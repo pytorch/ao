@@ -101,6 +101,23 @@ def _replace_dropout(m: torch.fx.GraphModule, train_to_eval: bool):
         m.recompile()
 
 
+def _copy_over_literal_bn_args(original_node: torch.fx.Node, new_node: torch.fx.Node):
+    """
+    Copy over literal args in batchnorm, such as momentum and eps, from the matched
+    node in the original graph to its replacement in the new graph.
+
+    Patterns are matched with `ignore_literals=True`, so without this the replacement
+    keeps the literals of its pattern instead of the ones the model was built with.
+    The training flag is not copied, since that is set by the replacement pattern.
+
+    Note: Unlike tensor args like the running stats, literal args are preserved in
+    the original nodes after replacement, so we can access them here.
+    """
+    assert original_node.target == new_node.target
+    # x, weight, bias, mean, var, training, [momentum, eps, cudnn_enabled]
+    new_node.args = new_node.args[:6] + original_node.args[6:]
+
+
 def _replace_batchnorm(m: torch.fx.GraphModule, train_to_eval: bool):
     """
     Switch batchnorm patterns in the model between train and eval modes.
@@ -110,11 +127,8 @@ def _replace_batchnorm(m: torch.fx.GraphModule, train_to_eval: bool):
     the batchnorm behavior between the two modes, so here we need to rewrite the aten
     batchnorm patterns manually to achieve the same effect.
     """
-    # TODO(Leslie): This function still fails to support custom momentum and eps value.
-    # Enable this support in future updates.
-
     # Avoid circular dependencies
-    from .utils import _get_aten_graph_module_for_pattern
+    from .utils import _get_aten_graph_module_for_pattern, _is_bn_node
 
     # Needed to ensure subgraph matches are self-contained
     m.graph.eliminate_dead_code()
@@ -172,13 +186,17 @@ def _replace_batchnorm(m: torch.fx.GraphModule, train_to_eval: bool):
 
     from torch.fx.subgraph_rewriter import replace_pattern_with_filters
 
-    replace_pattern_with_filters(
+    replacements = replace_pattern_with_filters(
         m,
         match_pattern,
         replacement_pattern,
         match_filters=[],
         ignore_literals=True,
     )
+    for r in replacements:
+        (original_bn,) = [n for p, n in r.nodes_map.items() if _is_bn_node(p)]
+        (new_bn,) = [n for n in r.replacements if _is_bn_node(n)]
+        _copy_over_literal_bn_args(original_bn, new_bn)
     m.recompile()
 
 

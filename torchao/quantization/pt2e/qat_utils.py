@@ -19,7 +19,10 @@ from torch.fx import Graph, GraphModule, Node
 from torch.fx.passes.utils.matcher_utils import SubgraphMatcher
 from torch.fx.subgraph_rewriter import ReplacedPatterns, replace_pattern_with_filters
 
-from torchao.quantization.pt2e.export_utils import WrapperModule
+from torchao.quantization.pt2e.export_utils import (
+    WrapperModule,
+    _copy_over_literal_bn_args,
+)
 from torchao.quantization.pt2e.quantizer import (
     DerivedQuantizationSpec,
     EdgeOrNode,
@@ -128,7 +131,7 @@ def _get_qat_conv_bn_pattern(conv_fn: Callable) -> Callable:
         conv_orig = conv / scale_factor where scale_factor = bn.weight / running_std.
         This is based on `nniqat.ConvBn2d._forward_approximate`.
         """
-        # TODO: allow setting eps
+        # Dummy value, replaced with the eps of the matched BN after subgraph rewriting
         bn_eps = 1e-5
         running_std = torch.sqrt(bn_running_var + bn_eps)
         scale_factor = bn_weight / running_std
@@ -170,7 +173,7 @@ def _get_qat_conv_bn_pattern_no_conv_bias(conv_fn: Callable) -> Callable:
         """
         Same as `_get_qat_conv_bn_pattern`, but handles the case with no conv bias.
         """
-        # TODO: allow setting eps
+        # Dummy value, replaced with the eps of the matched BN after subgraph rewriting
         bn_eps = 1e-5
         running_std = torch.sqrt(bn_running_var + bn_eps)
         scale_factor = bn_weight / running_std
@@ -238,7 +241,7 @@ def _get_quantized_qat_conv_bn_pattern(
     it with the normal [conv - bn] pattern, then fold the BN
     weights into conv.
     """
-    # TODO: allow setting eps
+    # Dummy value, not checked since this pattern is matched with `ignore_literals=True`
     bn_eps = 1e-5
 
     def _quantized_qat_conv_bn_pattern(
@@ -302,7 +305,7 @@ def _get_folded_quantized_qat_conv_bn_pattern(
     """
     Quantized QAT conv - bn pattern with bn weights being folded into conv.
     """
-    # TODO: allow setting eps
+    # Dummy value, replaced with the eps of the matched BN after subgraph rewriting
     bn_eps = 1e-5
 
     def _folded_quantized_qat_conv_bn_pattern(
@@ -546,6 +549,21 @@ def _copy_over_literal_conv_args(original_node: Node, new_node: Node):
     new_node.args = tuple(new_args[:3]) + original_node.args[3:]
 
 
+def _copy_over_bn_eps_to_running_std(bn_node: Node, replacement_nodes: list[Node]):
+    """
+    Set the eps in `running_std = sqrt(bn_running_var + bn_eps)` of a QAT replacement
+    subgraph, so that the weight scaling and the BN node use the same eps.
+    """
+    # x, weight, bias, running_mean, running_var, training, momentum, eps, cudnn_enabled
+    running_var, eps = bn_node.args[4], bn_node.args[7]
+    (add_node,) = [
+        n
+        for n in replacement_nodes
+        if n.target == torch.ops.aten.add.Tensor and n.args[0] is running_var
+    ]
+    add_node.update_arg(1, eps)
+
+
 def _update_conv_input_qspec_map_after_replacement(
     original_node: Node, replacement_node: Node
 ):
@@ -766,8 +784,7 @@ def _fuse_conv_bn_qat_helper(
     #   (a) Copy over metadata from original subgraph. This ensures the stack traces
     #       and annotations are preserved in the new subgraph
     #
-    #   (b) Copy over literal args for conv from the original subgraph
-    #       TODO: do this for literal args for batchnorm as well
+    #   (b) Copy over literal args for conv and batchnorm from the original subgraph
     #
     #   (c) Update all references of the old nodes in the original subgraph to refer
     #       to the corresponding nodes in the new subgraph in the annotations
@@ -801,6 +818,9 @@ def _fuse_conv_bn_qat_helper(
                     original_node, replacement_node
                 )
             all_original_to_replacement_nodes[original_node] = replacement_node
+        # Step (3b): Copy over batchnorm literal args
+        _copy_over_literal_bn_args(*replacement_dict["bn"])
+        _copy_over_bn_eps_to_running_std(replacement_dict["bn"][1], r.replacements)
 
     # Step (3c): Update old references in the special qspecs for all nodes in the graph
     for n in m.graph.nodes:
@@ -1071,7 +1091,9 @@ def _fold_conv_bn_qat_helper(
         for original_node, replacement_node in node_map.values():
             replacement_node.meta = original_node.meta
 
-        # Step (3): Copy over args for weight (and optionally bias) q - dq nodes
+        # Step (3): Copy over args for weight (and optionally bias) q - dq nodes,
+        # and literal args for BN since the fold below reads eps from the BN node
+        _copy_over_literal_bn_args(*node_map["bn"])
         _copy_over_q_dq_args(*node_map["conv_weight_q"])
         _copy_over_q_dq_args(*node_map["conv_weight_dq"])
         if "conv_bias_q" in node_map:
