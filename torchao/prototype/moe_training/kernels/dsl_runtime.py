@@ -82,8 +82,18 @@ _FLYDSL_RUNTIME_PACKAGES = {
 
 
 def _missing_flydsl_runtime_packages() -> list[str]:
+    """Check which FlyDSL runtime packages are missing.
+
+    Returns:
+        List of missing package names
+    """
     return _missing(_FLYDSL_RUNTIME_PACKAGES)
 
 
 def _flydsl_runtime_available() -> bool:
+    """Check if all FlyDSL runtime packages are available.
+
+    Returns:
+        True if all required packages are installed
+    """
     return len(_missing_flydsl_runtime_packages()) == 0
