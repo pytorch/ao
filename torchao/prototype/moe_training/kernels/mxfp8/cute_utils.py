@@ -8,7 +8,7 @@
 
 import inspect
 
-from torchao.prototype.moe_training.kernels.mxfp8.dsl_runtime import (  # noqa: F401
+from torchao.prototype.moe_training.kernels.dsl_runtime import (  # noqa: F401
     _CUTEDSL_RUNTIME_PACKAGES,
     _cutedsl_runtime_available,
     _missing_cutedsl_runtime_packages,

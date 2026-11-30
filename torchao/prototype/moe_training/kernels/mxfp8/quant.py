@@ -12,7 +12,7 @@ from torch.distributed.tensor import Replicate, Shard
 from torch.distributed.tensor.experimental import register_sharding
 from torch.utils._triton import has_triton_package
 
-from torchao.prototype.moe_training.kernels.mxfp8.dsl_runtime import (
+from torchao.prototype.moe_training.kernels.dsl_runtime import (
     _cutedsl_runtime_available,
     _flydsl_runtime_available,
     _missing_cutedsl_runtime_packages,

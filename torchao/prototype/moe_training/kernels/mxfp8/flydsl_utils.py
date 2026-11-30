@@ -28,7 +28,7 @@ import torch
 # -----------------------------------------------------------------------------
 # Runtime detection
 # -----------------------------------------------------------------------------
-from torchao.prototype.moe_training.kernels.mxfp8.dsl_runtime import (  # noqa: F401
+from torchao.prototype.moe_training.kernels.dsl_runtime import (  # noqa: F401
     _FLYDSL_RUNTIME_PACKAGES,
     _flydsl_runtime_available,
     _missing_flydsl_runtime_packages,

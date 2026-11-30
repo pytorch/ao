@@ -7,6 +7,7 @@
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 
 import torch
@@ -79,26 +80,36 @@ class TestLeanImport(unittest.TestCase):
 )
 class TestLeanImportNoDeviceQuery(unittest.TestCase):
     def test_torchao_import_does_not_query_cuda(self):
-        # runs without a gpu too: any device query during import raises
-        for module in _MODULES:
-            with self.subTest(module=module):
-                code = (
-                    "import torch\n"
-                    "def _fail(*args, **kwargs):\n"
-                    f"    raise AssertionError('import {module} queried the gpu')\n"
-                    "for name in ('is_available', 'device_count', 'get_device_capability',\n"
-                    "             'get_device_properties', '_lazy_init'):\n"
-                    "    setattr(torch.cuda, name, _fail)\n"
-                    f"import sys, {module}\n"
-                    f"assert 'cutlass' not in sys.modules, 'import {module} imported cutlass'\n"
-                )
-                result = subprocess.run(
-                    [sys.executable, "-c", code],
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
+        # runs without a gpu too: any device query during import raises.
+        # cutlass and flydsl stubs that raise on import go first on sys.path, so
+        # importing either fails here even where neither runtime is installed
+        with tempfile.TemporaryDirectory() as stubs:
+            for pkg in ("cutlass", "flydsl"):
+                os.makedirs(os.path.join(stubs, pkg))
+                with open(os.path.join(stubs, pkg, "__init__.py"), "w") as f:
+                    f.write(f"raise AssertionError('{pkg} was imported')\n")
+            for module in _MODULES:
+                with self.subTest(module=module):
+                    code = (
+                        "import sys\n"
+                        f"sys.path.insert(0, {stubs!r})\n"
+                        "import torch\n"
+                        "def _fail(*args, **kwargs):\n"
+                        f"    raise AssertionError('import {module} queried the gpu')\n"
+                        "for name in ('is_available', 'device_count', 'get_device_capability',\n"
+                        "             'get_device_properties', '_lazy_init'):\n"
+                        "    setattr(torch.cuda, name, _fail)\n"
+                        f"import {module}\n"
+                        "for pkg in ('cutlass', 'flydsl'):\n"
+                        f"    assert pkg not in sys.modules, f'import {module} imported {{pkg}}'\n"
+                    )
+                    result = subprocess.run(
+                        [sys.executable, "-c", code],
+                        capture_output=True,
+                        text=True,
+                        timeout=300,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":
