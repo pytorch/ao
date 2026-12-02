@@ -1643,7 +1643,7 @@ def _register_linear_dynamic_fp16_weight_prepack_pass(
             if add_node.kwargs.get("alpha", 1) != 1:
                 return False
             bias_node = match.kwargs["b"]
-            if not isinstance(bias_node, torch.fx.Node):
+            if not isinstance(bias_node, torch.fx.Node) or bias_node in match.nodes:
                 return False
             bias = bias_node.meta["val"]
             return (

@@ -2974,6 +2974,54 @@ class TestPatternMatcher(TestPatternMatcherBase):
 
     @skipIfNoDynamoSupport
     @skipIfNoONEDNN
+    @parametrize("use_relu", [False, True])
+    def test_linear_dynamic_fp16_self_add(self, use_relu):
+        """Reject self-add (`out + out`) where the matched reshape is captured as bias."""
+
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(16, 8, bias=False)
+
+            def forward(self, x):
+                out = self.linear(x.reshape(1, 16)).reshape(8)
+                out = out + out
+                return torch.relu(out) if use_relu else out
+
+        x = torch.randn(16)
+        quantizer = X86InductorQuantizer().set_global(
+            xiq.get_default_x86_inductor_quantization_config()
+        )
+        quantizer.set_module_type_qconfig(
+            torch.nn.Linear, xiq.get_x86_inductor_linear_dynamic_fp16_config()
+        )
+
+        def matcher_check_fn():
+            self.assertEqual(
+                counters["inductor"]["qlinear_weight_prepack_matcher_count"], 1
+            )
+            # Only the Linear core fuses; self-add and any following ReLU stay outside.
+            self.assertEqual(
+                counters["inductor"]["qlinear_weight_prepack_matcher_nodes"], 6
+            )
+
+        mod = _generate_ref_quantized_model(M().eval(), (x,), quantizer=quantizer)
+        self._test_common(
+            mod,
+            (x,),
+            matcher_check_fn,
+            atol=1e-2,
+            rtol=1e-2,
+            check_output_dtype=True,
+            include_ops=["torch.ops.onednn.linear_dynamic_fp16.default"],
+            exclude_ops=[
+                "torch.ops.onednn.linear_relu_dynamic_fp16.default",
+                "torch.ops.aten.mm.default",
+            ],
+        )
+
+    @skipIfNoDynamoSupport
+    @skipIfNoONEDNN
     # TODO: investigate options of torch.compile in fbcode
     @unittest.skipIf(IS_FBCODE, "Failing in fbcode")
     @parametrize(
