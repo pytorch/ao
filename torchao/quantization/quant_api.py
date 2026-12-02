@@ -1817,3 +1817,44 @@ def _unwrap_float8_linear(module: Float8Linear) -> nn.Linear:
     new_module.weight = module.weight
     new_module.bias = module.bias
     return new_module
+
+
+def dequantize_weight_(
+    module: torch.nn.Module,
+    parameter_name: str = "weight",
+    output_dtype: Optional[torch.dtype] = None,
+) -> nn.Module:
+    """Revert a tensor-subclass wrapped weight back to a plain tensor, in place.
+
+    The wrap carrier's counterpart of the swap carrier's ``to_linear`` revert:
+    restores ``parameter_name`` from the subclass' own ``dequantize()``
+    (``Float8Tensor`` / ``MXTensor``), keeping the module object, state-dict
+    keys and ``requires_grad`` unchanged. No-op when the parameter is not a
+    wrapped ``Float8Tensor`` / ``MXTensor`` (so repeated calls are safe).
+    DTensor-wrapped weights are not supported.
+
+    Args:
+        module (nn.Module): The module whose parameter should be reverted.
+        parameter_name (str): Name of the parameter to revert; defaults to "weight".
+        output_dtype (Optional[torch.dtype]): Dtype for the dequantized tensor;
+            defaults to the subclass' own default (the original high-precision dtype).
+
+    Returns:
+        nn.Module: The same module.
+    """
+    param = getattr(module, parameter_name, None)
+    if not isinstance(param, torch.nn.Parameter):
+        return module
+    # Lazy import: prototype/mx_formats imports torchao.quantization at module
+    # level, so a module-level import here would cycle.
+    from torchao.prototype.mx_formats.mx_tensor import MXTensor
+
+    if not isinstance(param, (Float8Tensor, MXTensor)):
+        return module
+    plain = param.dequantize(output_dtype)
+    setattr(
+        module,
+        parameter_name,
+        torch.nn.Parameter(plain, requires_grad=param.requires_grad),
+    )
+    return module
