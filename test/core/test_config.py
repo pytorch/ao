@@ -23,6 +23,10 @@ from torchao.core.config import (
 from torchao.prototype.awq import (
     AWQConfig,
 )
+from torchao.prototype.moe_training.config import (
+    Float8TrainingOpConfig,
+    MXFP8TrainingOpConfig,
+)
 from torchao.prototype.mx_formats import MXDynamicActivationMXWeightConfig
 from torchao.prototype.parq.quant import StretchedIntxWeightConfig
 from torchao.quantization import (
@@ -32,6 +36,12 @@ from torchao.quantization import (
     PerGroup,
     PerRow,
     PerTensor,
+)
+from torchao.quantization.qat import (
+    Float8FakeQuantizeConfig,
+    IntxFakeQuantizeConfig,
+    QATConfig,
+    QATStep,
 )
 from torchao.quantization.quant_api import (
     Float8DynamicActivationFloat8WeightConfig,
@@ -87,6 +97,18 @@ configs = [
     ),
     AWQConfig(Int4WeightOnlyConfig(group_size=128), step="prepare_for_loading"),
     MXDynamicActivationMXWeightConfig(),
+    QATConfig(
+        weight_config=IntxFakeQuantizeConfig(
+            torch.int32, PerTensor(), quant_min=0, quant_max=65535
+        ),
+        step=QATStep.PREPARE,
+    ),
+    QATConfig(
+        weight_config=Float8FakeQuantizeConfig(torch.float8_e4m3fn, PerTensor()),
+        step=QATStep.PREPARE,
+    ),
+    MXFP8TrainingOpConfig(),
+    Float8TrainingOpConfig(),
 ]
 
 
