@@ -581,6 +581,7 @@ def _update_conv_input_qspec_map_after_replacement(
 def _update_special_qspecs_after_replacement(
     node: Node,
     original_to_replacement_node: dict[Node, Node],
+    edge_or_node_replacements: dict[EdgeOrNode, EdgeOrNode] | None = None,
 ):
     """
     Update the `SharedQuantizationSpec`s and `DerivedQuantizationSpec`s
@@ -592,6 +593,8 @@ def _update_special_qspecs_after_replacement(
     """
 
     def _get_new_edge_or_node(edge_or_node: EdgeOrNode):
+        if edge_or_node_replacements and edge_or_node in edge_or_node_replacements:
+            return edge_or_node_replacements[edge_or_node]
         if isinstance(edge_or_node, Node):
             _node = edge_or_node
             return original_to_replacement_node.get(_node, _node)
@@ -1064,12 +1067,19 @@ def _fold_conv_bn_qat_helper(
     m.recompile()
     _remove_extra_dequantize(m)
 
+    all_original_to_replacement_nodes = {}
     for r in replacements:
         node_map = _get_conv_bn_pattern_nodes(r)
 
         # Step (2): Copy over metadata from original subgraph
         for original_node, replacement_node in node_map.values():
-            replacement_node.meta = original_node.meta
+            replacement_node.meta = copy.copy(original_node.meta)
+            annotation = original_node.meta.get("quantization_annotation")
+            if annotation is not None:
+                replacement_node.meta["quantization_annotation"] = dataclasses.replace(
+                    annotation, input_qspec_map=dict(annotation.input_qspec_map)
+                )
+            all_original_to_replacement_nodes[original_node] = replacement_node
 
         # Step (3): Copy over args for weight (and optionally bias) q - dq nodes
         _copy_over_q_dq_args(*node_map["conv_weight_q"])
@@ -1093,6 +1103,10 @@ def _fold_conv_bn_qat_helper(
             if _is_conv_or_conv_transpose_node(original_node):
                 _copy_over_literal_conv_args(original_node, conv_node)
 
+    for node in m.graph.nodes:
+        _update_special_qspecs_after_replacement(
+            node, all_original_to_replacement_nodes
+        )
     m.graph.eliminate_dead_code()
     m.recompile()
     return m
