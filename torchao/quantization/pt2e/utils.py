@@ -1039,10 +1039,12 @@ def _get_conv_bn_fusion_nodes(bn_node: Node) -> Optional[tuple[Node, Node]]:
 
 
 # fuse conv bn weights, inplace modification of the graph_module and graph
-def _batch_norm_output(bn_node: Node) -> Optional[Node]:
+def _batch_norm_output(
+    bn_node: Node, *, allow_training: bool = False
+) -> Optional[Node]:
     """The normalized output, if nothing reads the other batch norm outputs."""
     bn_args = _get_all_arguments_as_kwargs(bn_node)
-    if bn_args.get("training", False):
+    if bn_args.get("training", False) and not allow_training:
         return None
     if bn_node.target == torch.ops.aten.batch_norm.default:
         return bn_node
@@ -1055,7 +1057,9 @@ def _batch_norm_output(bn_node: Node) -> Optional[Node]:
     return normalized[0]
 
 
-def _get_bn_conv_fusion_nodes(bn_node: Node) -> Optional[tuple[Node, Node]]:
+def _get_bn_conv_fusion_nodes(
+    bn_node: Node, *, allow_training: bool = False
+) -> Optional[tuple[Node, Node]]:
     """The conv a batch norm feeding it folds into, and the node the conv reads
     the batch norm's output from.
 
@@ -1067,7 +1071,7 @@ def _get_bn_conv_fusion_nodes(bn_node: Node) -> Optional[tuple[Node, Node]]:
     place, so nothing else may read them, and the batch norm's parameters have to
     be constants.
     """
-    bn_output = _batch_norm_output(bn_node)
+    bn_output = _batch_norm_output(bn_node, allow_training=allow_training)
     if bn_output is None or len(bn_output.users) != 1:
         return None
     bn_args = _get_all_arguments_as_kwargs(bn_node)

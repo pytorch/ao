@@ -11,6 +11,10 @@ from torch.fx.passes.infra.pass_manager import PassManager
 from torch.fx.passes.shape_prop import _extract_tensor_metadata
 from torch.multiprocessing.reductions import StorageWeakRef
 
+from torchao.quantization.pt2e.bn_conv_qat import (
+    _fold_bn_conv_qat,
+    _fuse_bn_conv_qat,
+)
 from torchao.quantization.pt2e.qat_utils import _fold_conv_bn_qat, _fuse_conv_bn_qat
 from torchao.quantization.pt2e.quantizer import (  # noqa: F401
     DuplicateDQPass,
@@ -132,7 +136,7 @@ def prepare_pt2e(
     # TODO: check qconfig_mapping to make sure conv and bn are both configured
     # to be quantized before fusion
     # TODO: (maybe) rewrite this with subgraph_rewriter
-    # BN-to-Conv fusion is PTQ-only here; QAT needs a training-aware rewrite.
+    # PTQ folds before annotation; QAT uses a separate training-aware rewrite.
     _fuse_conv_bn_(model, fuse_bn_conv=fuse_bn_conv)
     _fuse_linear_bn_(model)
     model = quantizer.transform_for_annotation(model)
@@ -182,12 +186,22 @@ def prepare_pt2e(
 def prepare_qat_pt2e(
     model: GraphModule,
     quantizer: Quantizer,
+    *,
+    fuse_bn_conv: bool = False,
 ) -> GraphModule:
     """Prepare a model for quantization aware training
 
     Args:
       * `model` (torch.fx.GraphModule): see :func:`~torchao.quantization.pt2e.quantize_pt2e.prepare_pt2e`
       * `quantizer`: see :func:`~torchao.quantization.pt2e.quantize_pt2e.prepare_pt2e`
+      * `fuse_bn_conv` (bool): Opt in to training-aware BN-to-Conv fusion.
+        Defaults to False. The raw input and effective folded weight are
+        fake-quantized, while BN affine parameters remain trainable and running
+        statistics continue updating. Conversion removes the BN using its final
+        running statistics. QAT supports FP32 training captures with tracked
+        statistics, literal momentum and float biases; functionalized BN and
+        unsupported annotations are left unchanged. See :func:`prepare_pt2e`
+        for accuracy tradeoffs.
 
     Return:
       A GraphModule with fake quant modules (based on quantizer annotation), ready for
@@ -245,6 +259,8 @@ def prepare_qat_pt2e(
     # Perform fusion after annotate to avoid quantizing ops in the new
     # subgraph that don't need to be quantized
     # TODO: only fuse if conv and bn are both configured to be quantized
+    if fuse_bn_conv:
+        model = _fuse_bn_conv_qat(model)
     _fuse_conv_bn_qat(model)
     model = prepare(
         model,
@@ -525,6 +541,7 @@ def convert_pt2e(
                 fold_quantize_into_mutable_buffers=fold_quantize_into_mutable_buffers,
             )
             setattr(model, while_loop_body_fn_node.target, converted_while_loop_body_fn)
+    model = _fold_bn_conv_qat(model)
     model = _convert_to_reference_decomposed_fx(model)
     model = _fold_conv_bn_qat(model)
 

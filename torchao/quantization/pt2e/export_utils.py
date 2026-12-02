@@ -114,7 +114,33 @@ def _replace_batchnorm(m: torch.fx.GraphModule, train_to_eval: bool):
     # Enable this support in future updates.
 
     # Avoid circular dependencies
-    from .utils import _get_aten_graph_module_for_pattern
+    from .utils import (
+        _get_all_arguments_as_kwargs,
+        _get_aten_graph_module_for_pattern,
+        _set_all_arguments_from_kwargs,
+    )
+
+    nodes = {node.name: node for node in m.graph.nodes}
+    for node in m.graph.nodes:
+        if node.meta.get("bn_conv_qat_non_affine"):
+            args = _get_all_arguments_as_kwargs(node)
+            if (
+                node.target
+                == torch.ops.aten._native_batch_norm_legit_no_training.default
+            ):
+                if not train_to_eval:
+                    node.target = torch.ops.aten._native_batch_norm_legit.default
+                    args["training"] = True
+            else:
+                args["training"] = not train_to_eval
+            _set_all_arguments_from_kwargs(node, args)
+        info = node.meta.get("bn_conv_qat")
+        if info is not None:
+            for name in info.counter_updates:
+                update = nodes[name]
+                args = _get_all_arguments_as_kwargs(update)
+                args["other"] = int(not train_to_eval)
+                _set_all_arguments_from_kwargs(update, args)
 
     # Needed to ensure subgraph matches are self-contained
     m.graph.eliminate_dead_code()
@@ -172,11 +198,17 @@ def _replace_batchnorm(m: torch.fx.GraphModule, train_to_eval: bool):
 
     from torch.fx.subgraph_rewriter import replace_pattern_with_filters
 
+    def unmarked_bn(match, original_graph, pattern_graph):
+        return not any(
+            isinstance(node, torch.fx.Node) and node.meta.get("bn_conv_qat_non_affine")
+            for node in match.nodes_map.values()
+        )
+
     replace_pattern_with_filters(
         m,
         match_pattern,
         replacement_pattern,
-        match_filters=[],
+        match_filters=[unmarked_bn],
         ignore_literals=True,
     )
     m.recompile()

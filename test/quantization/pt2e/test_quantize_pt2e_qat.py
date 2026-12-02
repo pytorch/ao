@@ -30,7 +30,12 @@ from torch.testing._internal.common_quantization import (
     skipIfNoQNNPACK,
 )
 from torch.testing._internal.common_quantized import override_quantized_engine
-from torch.testing._internal.common_utils import TEST_XPU, run_tests
+from torch.testing._internal.common_utils import (
+    TEST_XPU,
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+)
 
 import torchao
 from torchao.quantization.pt2e import (
@@ -50,6 +55,10 @@ from torchao.quantization.pt2e.quantizer import (
     QuantizationSpec,
     Quantizer,
     SharedQuantizationSpec,
+)
+from torchao.quantization.pt2e.utils import (
+    _get_all_arguments_as_kwargs,
+    _set_all_arguments_from_kwargs,
 )
 from torchao.testing.pt2e._xnnpack_quantizer import (
     XNNPACKQuantizer,
@@ -1588,6 +1597,390 @@ class TestFusedMovingAvgObsFakeQuantizeQParams(QuantizationTestCase):
         converted_scale = getattr(m, scale_nodes[0].target)
         torch.testing.assert_close(converted_scale, expected_scale, atol=0, rtol=0)
         self.assertFalse(torch.equal(converted_scale, obs_scale))
+
+
+@instantiate_parametrized_tests
+class TestBNConvQAT(PT2EQATTestCase):
+    class _Quantizer(Quantizer):
+        def __init__(self, per_channel=True, share_output=False):
+            self.config = get_symmetric_quantization_config(
+                is_qat=True, is_per_channel=per_channel
+            )
+            self.share_output = share_output
+
+        def annotate(self, model):
+            for node in model.graph.nodes:
+                if node.target not in {
+                    torch.ops.aten.conv1d.default,
+                    torch.ops.aten.conv2d.default,
+                    torch.ops.aten.conv3d.default,
+                    torch.ops.aten.convolution.default,
+                }:
+                    continue
+                args = _get_all_arguments_as_kwargs(node)
+                output_spec = self.config.output_activation
+                if self.share_output:
+                    output_spec = SharedQuantizationSpec((args["input"], node))
+                input_specs = {
+                    args["input"]: self.config.input_activation,
+                    args["weight"]: self.config.weight,
+                }
+                if args["bias"] is not None:
+                    input_specs[args["bias"]] = None
+                node.meta["quantization_annotation"] = QuantizationAnnotation(
+                    input_qspec_map=input_specs,
+                    output_qspec=output_spec,
+                    _annotated=True,
+                )
+            return model
+
+        def validate(self, model):
+            pass
+
+    def _make_model(self, dim=2, bias=True, affine=True, output_bn=False):
+        bn_class = (torch.nn.BatchNorm1d, torch.nn.BatchNorm2d, torch.nn.BatchNorm3d)[
+            dim - 1
+        ]
+        conv_class = (torch.nn.Conv1d, torch.nn.Conv2d, torch.nn.Conv3d)[dim - 1]
+        bn = bn_class(3, eps=1e-3, momentum=0.3, affine=affine)
+        with torch.no_grad():
+            bn.running_mean.copy_(torch.tensor([-1.0, 2.0, 3.0]))
+            bn.running_var.copy_(torch.tensor([0.5, 1.5, 2.0]))
+            if affine:
+                bn.weight.copy_(torch.tensor([0.0, -0.75, 1.25]))
+                bn.bias.copy_(torch.tensor([0.1, -0.2, 0.3]))
+        layers = [bn, conv_class(3, 4, 3, bias=bias)]
+        if output_bn:
+            layers.append(bn_class(4))
+        return torch.nn.Sequential(*layers).train()
+
+    def _prepare(self, model, inputs, **kwargs):
+        exported = torch.export.export(
+            copy.deepcopy(model), inputs, strict=True
+        ).module()
+        return prepare_qat_pt2e(exported, self._Quantizer(), **kwargs)
+
+    def _bn_nodes(self, model):
+        targets = {
+            torch.ops.aten.batch_norm.default,
+            torch.ops.aten._native_batch_norm_legit.default,
+            torch.ops.aten._native_batch_norm_legit_no_training.default,
+        }
+        return [node for node in model.graph.nodes if node.target in targets]
+
+    @parametrize(
+        "dim,bias,affine", [(1, True, False), (2, False, True), (3, True, True)]
+    )
+    def test_bn_conv_qat_training(self, dim, bias, affine):
+        eager = self._make_model(dim, bias, affine)
+        inputs = (torch.randn((2, 3) + (6,) * dim),)
+        prepared = self._prepare(eager, inputs, fuse_bn_conv=True)
+        self.assertIsNone(
+            _get_all_arguments_as_kwargs(self._bn_nodes(prepared)[0])["weight"]
+        )
+        for module in prepared.modules():
+            if hasattr(module, "disable_fake_quant"):
+                module.disable_fake_quant()
+                module.disable_observer()
+        for offset in (3.0, -2.0):
+            eager.zero_grad()
+            prepared.zero_grad()
+            batch = torch.randn_like(inputs[0]) + offset
+            x_ref = batch.clone().requires_grad_()
+            x_qat = batch.clone().requires_grad_()
+            expected = eager(x_ref)
+            actual = prepared(x_qat)
+            torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
+            expected.square().mean().backward()
+            actual.square().mean().backward()
+            torch.testing.assert_close(x_qat.grad, x_ref.grad, atol=2e-5, rtol=2e-5)
+            for name, parameter in eager.named_parameters():
+                torch.testing.assert_close(
+                    prepared.get_parameter(name).grad,
+                    parameter.grad,
+                    atol=2e-5,
+                    rtol=2e-5,
+                )
+            for name, buffer in eager.named_buffers():
+                torch.testing.assert_close(prepared.get_buffer(name), buffer)
+        if affine:
+            self.assertGreater(prepared.get_parameter("0.weight").grad[0].abs(), 1e-7)
+
+    def test_bn_conv_qat_default_is_off(self):
+        eager = self._make_model()
+        inputs = (torch.randn(2, 3, 6, 6),)
+        prepared = self._prepare(eager, inputs)
+        bn = self._bn_nodes(prepared)[0]
+        args = _get_all_arguments_as_kwargs(bn)
+        self.assertIsNotNone(args["weight"])
+        self.assertIsNotNone(args["bias"])
+        conv = next(
+            n for n in prepared.graph.nodes if n.target == torch.ops.aten.conv2d.default
+        )
+        weight_fq = _get_all_arguments_as_kwargs(conv)["weight"]
+        self.assertEqual(weight_fq.args[0].op, "get_attr")
+
+    def _freeze_observers_for_conversion_parity(self, prepared):
+        for module in prepared.modules():
+            if isinstance(module, FusedMovingAvgObsFakeQuantize):
+                # Compare conversion to the qparams actually used by the fused
+                # kernel, not the separate observer's slightly different formula.
+                module.use_kernel_qparams = True
+            if hasattr(module, "disable_observer"):
+                module.disable_observer()
+
+    @parametrize(
+        "per_channel,bias,fold_quantize", [(False, True, False), (True, False, True)]
+    )
+    def test_bn_conv_qat_convert(self, per_channel, bias, fold_quantize):
+        eager = self._make_model(bias=bias)
+        inputs = (torch.randn(2, 3, 6, 6),)
+        exported = torch.export.export(
+            copy.deepcopy(eager), inputs, strict=True
+        ).module()
+        prepared = prepare_qat_pt2e(
+            exported, self._Quantizer(per_channel), fuse_bn_conv=True
+        )
+        for offset in (1.0, -3.0, 2.0):
+            prepared(inputs[0] + offset)
+        self._freeze_observers_for_conversion_parity(prepared)
+        torchao.quantization.pt2e.move_exported_model_to_eval(prepared)
+        counter = prepared.get_buffer("0.num_batches_tracked").clone()
+        expected = prepared(*inputs)
+        torch.testing.assert_close(
+            prepared.get_buffer("0.num_batches_tracked"), counter
+        )
+        converted = convert_pt2e(prepared, fold_quantize=fold_quantize)
+        for node in prepared.graph.nodes:
+            annotation = node.meta.get("quantization_annotation")
+            if annotation is not None:
+                self.assertTrue(
+                    all(
+                        src.graph is prepared.graph
+                        for src in annotation.input_qspec_map
+                    )
+                )
+        for node in converted.graph.nodes:
+            annotation = node.meta.get("quantization_annotation")
+            if annotation is not None:
+                self.assertTrue(
+                    all(
+                        src.graph is converted.graph
+                        for src in annotation.input_qspec_map
+                    )
+                )
+        torch.testing.assert_close(converted(*inputs), expected, atol=1e-5, rtol=1e-5)
+        self.assertEqual(self._bn_nodes(converted), [])
+        conv = next(
+            n
+            for n in converted.graph.nodes
+            if n.target == torch.ops.aten.conv2d.default
+        )
+        self.assertEqual(
+            _get_all_arguments_as_kwargs(conv)["input"].target,
+            torch.ops.quantized_decomposed.dequantize_per_tensor.default,
+        )
+        before = {name: value.clone() for name, value in converted.named_buffers()}
+        converted(*inputs)
+        for name, value in converted.named_buffers():
+            torch.testing.assert_close(value, before[name])
+
+    @parametrize("fold_quantize", [False, True])
+    def test_bn_conv_qat_with_output_bn(self, fold_quantize):
+        eager = self._make_model(output_bn=True)
+        inputs = (torch.randn(2, 3, 6, 6),)
+        exported = torch.export.export(
+            copy.deepcopy(eager), inputs, strict=True
+        ).module()
+        quantizer = XNNPACKQuantizer().set_global(
+            get_symmetric_quantization_config(is_qat=True, is_per_channel=True)
+        )
+        prepared = prepare_qat_pt2e(exported, quantizer, fuse_bn_conv=True)
+        self.assertIsNone(
+            _get_all_arguments_as_kwargs(self._bn_nodes(prepared)[0])["weight"]
+        )
+        conv = next(
+            n for n in prepared.graph.nodes if n.target == torch.ops.aten.conv2d.default
+        )
+        conv.meta["quantization_tag"] = "bn_conv_bn"
+        prepared(*inputs)
+        self._freeze_observers_for_conversion_parity(prepared)
+        torchao.quantization.pt2e.move_exported_model_to_eval(prepared)
+        expected = prepared(*inputs)
+        converted = convert_pt2e(prepared, fold_quantize=fold_quantize)
+        self.assertEqual(self._bn_nodes(converted), [])
+        conv = next(
+            n
+            for n in converted.graph.nodes
+            if n.target == torch.ops.aten.conv2d.default
+        )
+        weight_dq = _get_all_arguments_as_kwargs(conv)["weight"]
+        self.assertEqual(weight_dq.meta.get("quantization_tag"), "bn_conv_bn")
+        bias = _get_all_arguments_as_kwargs(conv)["bias"]
+        self.assertTrue(str(bias.target).startswith("_bn_conv_"))
+        self.assertFalse(converted.get_parameter(str(bias.target)).requires_grad)
+        weight_q = weight_dq.args[0]
+        if fold_quantize:
+            self.assertEqual(weight_q.op, "get_attr")
+        else:
+            weight = weight_q.args[0]
+            self.assertFalse(converted.get_parameter(str(weight.target)).requires_grad)
+            live = set(converted.graph.nodes)
+            self.assertLessEqual(
+                set(conv.meta["quantization_annotation"].input_qspec_map), live
+            )
+        torch.testing.assert_close(converted(*inputs), expected, atol=1e-5, rtol=1e-5)
+
+    def test_bn_conv_qat_preserves_trained_qparams(self):
+        eager = self._make_model()
+        inputs = (torch.randn(2, 3, 6, 6),)
+        prepared = self._prepare(eager, inputs, fuse_bn_conv=True)
+        prepared(*inputs)
+        conv = next(
+            n for n in prepared.graph.nodes if n.target == torch.ops.aten.conv2d.default
+        )
+        weight_fq = _get_all_arguments_as_kwargs(conv)["weight"]
+        conv.meta["target_dtype_info"] = {"weight_index": 1}
+        observer = prepared.get_submodule(str(weight_fq.target))
+        expected_scale, expected_zero_point = observer.calculate_qparams()
+        expected_scale = expected_scale.clone()
+        expected_zero_point = expected_zero_point.clone()
+        self.assertEqual(observer.observer_enabled[0], 1)
+        prepared.get_buffer("0.running_var").mul_(4)
+        refresh_modes = []
+
+        def record_refresh(module, _args):
+            refresh_modes.append(int(module.observer_enabled[0]))
+
+        with observer.register_forward_pre_hook(record_refresh):
+            converted = convert_pt2e(prepared, fold_quantize=False)
+        self.assertEqual(refresh_modes, [0])
+        conv = next(
+            n
+            for n in converted.graph.nodes
+            if n.target == torch.ops.aten.conv2d.default
+        )
+        dq = _get_all_arguments_as_kwargs(conv)["weight"]
+        args = _get_all_arguments_as_kwargs(dq)
+        actual_scale = converted.get_buffer(str(args["scales"].target))
+        actual_zero_point = converted.get_buffer(str(args["zero_points"].target))
+        torch.testing.assert_close(actual_scale, expected_scale, atol=0, rtol=0)
+        torch.testing.assert_close(
+            actual_zero_point, expected_zero_point, atol=0, rtol=0
+        )
+        self.assertEqual(observer.observer_enabled[0], 1)
+
+    def test_bn_conv_qat_resolves_shared_bn_input(self):
+        eager = self._make_model()
+        inputs = (torch.randn(2, 3, 6, 6),)
+        exported = torch.export.export(eager, inputs, strict=True).module()
+        bn = self._bn_nodes(exported)[0]
+        x = _get_all_arguments_as_kwargs(bn)["input"]
+        output = (
+            next(node for node in bn.users if node.target == operator.getitem)
+            if isinstance(bn.meta["val"], tuple)
+            else bn
+        )
+
+        class QuantizerWithSharedBN(self._Quantizer):
+            def annotate(quantizer, model):
+                super().annotate(model)
+                bn.meta["quantization_annotation"] = QuantizationAnnotation(
+                    input_qspec_map={x: quantizer.config.input_activation},
+                    allow_implicit_sharing=False,
+                    _annotated=True,
+                )
+                output.meta.setdefault(
+                    "quantization_annotation", QuantizationAnnotation(_annotated=True)
+                ).output_qspec = SharedQuantizationSpec((x, bn))
+                conv = next(iter(output.users))
+                conv.meta["quantization_annotation"].input_qspec_map[output] = (
+                    SharedQuantizationSpec(output)
+                )
+                return model
+
+        prepared = prepare_qat_pt2e(
+            exported, QuantizerWithSharedBN(), fuse_bn_conv=True
+        )
+        bn = self._bn_nodes(prepared)[0]
+        annotation = bn.meta["quantization_annotation"]
+        self.assertTrue(bn.meta["bn_conv_qat_non_affine"])
+        self.assertFalse(annotation.allow_implicit_sharing)
+        self.assertIsInstance(annotation.input_qspec_map[x], QuantizationSpec)
+        self.assertIs(_get_all_arguments_as_kwargs(bn)["input"].args[0], x)
+        prepared(*inputs)
+
+    def test_bn_conv_qat_skips_forward_qspec_dependency(self):
+        class Model(torch.nn.Sequential):
+            def forward(self, x):
+                early = x.relu()
+                return early, super().forward(x)
+
+        class QuantizerWithEarlyUser(self._Quantizer):
+            def annotate(self, model):
+                super().annotate(model)
+                early = next(
+                    n
+                    for n in model.graph.nodes
+                    if n.target == torch.ops.aten.relu.default
+                )
+                conv = next(
+                    n
+                    for n in model.graph.nodes
+                    if n.target == torch.ops.aten.conv2d.default
+                )
+                weight = _get_all_arguments_as_kwargs(conv)["weight"]
+                weight.meta["quantization_annotation"] = QuantizationAnnotation(
+                    output_qspec=self.config.weight, _annotated=True
+                )
+                early.meta["quantization_annotation"] = QuantizationAnnotation(
+                    output_qspec=SharedQuantizationSpec(weight), _annotated=True
+                )
+                return model
+
+        eager = Model(*self._make_model())
+        inputs = (torch.randn(2, 3, 6, 6),)
+        exported = torch.export.export(eager, inputs, strict=True).module()
+        prepared = prepare_qat_pt2e(
+            exported, QuantizerWithEarlyUser(per_channel=False), fuse_bn_conv=True
+        )
+        bn = self._bn_nodes(prepared)[0]
+        self.assertIsNotNone(_get_all_arguments_as_kwargs(bn)["weight"])
+        self.assertFalse(bn.meta.get("bn_conv_qat_non_affine"))
+        prepared(*inputs)
+
+    @parametrize("dtype,eps", [(torch.float32, 0.0), (torch.float16, 1e-3)])
+    def test_bn_conv_qat_skips_unsupported_state(self, dtype, eps):
+        eager = self._make_model().to(dtype)
+        inputs = (torch.randn(2, 3, 6, 6, dtype=dtype),)
+        exported = torch.export.export(eager, inputs, strict=True).module()
+        bn = self._bn_nodes(exported)[0]
+        args = _get_all_arguments_as_kwargs(bn)
+        # Some export builds reject zero epsilon before prepare sees it.
+        args["eps"] = eps
+        _set_all_arguments_from_kwargs(bn, args)
+        exported.recompile()
+        prepared = prepare_qat_pt2e(exported, self._Quantizer(), fuse_bn_conv=True)
+        bn = self._bn_nodes(prepared)[0]
+        self.assertIsNotNone(_get_all_arguments_as_kwargs(bn)["weight"])
+        self.assertFalse(bn.meta.get("bn_conv_qat_non_affine"))
+
+    def test_bn_conv_qat_shared_qparams(self):
+        eager = self._make_model()
+        inputs = (torch.randn(2, 3, 6, 6),)
+        exported = torch.export.export(
+            copy.deepcopy(eager), inputs, strict=True
+        ).module()
+        prepared = prepare_qat_pt2e(
+            exported, self._Quantizer(share_output=True), fuse_bn_conv=True
+        )
+        prepared(*inputs)
+        self._freeze_observers_for_conversion_parity(prepared)
+        torchao.quantization.pt2e.move_exported_model_to_eval(prepared)
+        expected = prepared(*inputs)
+        converted = convert_pt2e(prepared)
+        self.assertEqual(self._bn_nodes(converted), [])
+        torch.testing.assert_close(converted(*inputs), expected, atol=1e-5, rtol=1e-5)
 
 
 if __name__ == "__main__":
