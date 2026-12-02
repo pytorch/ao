@@ -637,6 +637,23 @@ def _get_all_arguments(orig_args, orig_kwargs, args_schema):
     return all_args
 
 
+def _get_all_arguments_as_kwargs(node: Node) -> dict[str, Any]:
+    schema = node.target._schema.arguments  # type: ignore[union-attr]
+    return dict(
+        zip(
+            (arg.name for arg in schema),
+            _get_all_arguments(node.args, node.kwargs, schema),
+        )
+    )
+
+
+def _set_all_arguments_from_kwargs(node: Node, arguments: dict[str, Any]) -> None:
+    schema = node.target._schema.arguments  # type: ignore[union-attr]
+    positional_names = (arg.name for arg in schema if not arg.kwarg_only)
+    node.args = tuple(arguments[name] for name in positional_names)
+    node.kwargs = {arg.name: arguments[arg.name] for arg in schema if arg.kwarg_only}
+
+
 def _is_supported_batch_norm_for_training(node: Node):
     """
     Return True if the given node refers to an aten batch norm op QAT supports.
@@ -703,7 +720,7 @@ def _is_aten_or_core_aten_bn_foldable_conv_node(n: Node) -> bool:
         n.op == "call_function"
         and n.target == torch.ops.aten.convolution.default
         # fold_bn_weights_into_conv_node would take a transposed one for a regular conv.
-        and n.args[6] is False
+        and _get_all_arguments_as_kwargs(n)["transposed"] is False
     )
 
 
@@ -725,6 +742,39 @@ def _is_bn_node(n: Node):
         _is_supported_batch_norm_for_training(n)
         or n.target == torch.ops.aten._native_batch_norm_legit_no_training.default
     )
+
+
+def _assign_fused_conv_parameters(
+    conv_node: Node,
+    conv_weight_node: Node,
+    conv_bias_node: Optional[Node],
+    fused_weight: torch.nn.Parameter,
+    fused_bias: torch.nn.Parameter,
+    m: GraphModule,
+) -> None:
+    """Store a batch norm-folded weight and bias as ``conv_node``'s parameters,
+    adding a bias if it has none."""
+    conv_args = _get_all_arguments_as_kwargs(conv_node)
+
+    weight_attr_name = conv_weight_node.target
+    assert isinstance(weight_attr_name, str)
+    _assign_attr(fused_weight, m, weight_attr_name, _AttrKind.PARAMETER)
+    if conv_bias_node is not None:
+        bias_attr_name = conv_bias_node.target
+        _assign_attr(fused_bias, m, str(bias_attr_name), _AttrKind.PARAMETER)
+    else:
+        bias_attr_name = weight_attr_name + "_bias"
+        _assign_attr(fused_bias, m, bias_attr_name, _AttrKind.PARAMETER)
+        with m.graph.inserting_before(conv_node):
+            get_bias_node = m.graph.get_attr(bias_attr_name)
+        if "val" in conv_node.meta:
+            get_bias_node.meta["val"] = conv_node.meta["val"].fake_mode.from_tensor(
+                fused_bias,
+                static_shapes=True,
+            )
+        # NOTE: here we assume the bias of conv is not quantized!
+        conv_args["bias"] = get_bias_node
+    _set_all_arguments_from_kwargs(conv_node, conv_args)
 
 
 def fold_bn_weights_into_conv_node(
@@ -761,12 +811,6 @@ def fold_bn_weights_into_conv_node(
         conv_w, conv_b, bn_rm, bn_rv, bn_eps, bn_w, bn_b, transpose=transpose
     )
 
-    # update the weight and bias for conv
-    conv_args = list(conv_node.args)
-    # filling in the default bias argument
-    if len(conv_args) == 2:
-        conv_args.append(None)
-
     if fake_fuse:
         fused_weight = torch.nn.Parameter(conv_w, conv_w.requires_grad)
         if conv_b is not None:
@@ -780,26 +824,9 @@ def fold_bn_weights_into_conv_node(
             conv_w, conv_b, bn_rm, bn_rv, bn_eps, bn_w, bn_b, transpose=transpose
         )
 
-    # calling data since the fused_weight and fused_bias are nn.Parameter
-    weight_attr_name = conv_weight_node.target
-    assert isinstance(weight_attr_name, str)
-    _assign_attr(fused_weight, m, weight_attr_name, _AttrKind.PARAMETER)
-    if conv_bias_node is not None:
-        bias_attr_name = conv_bias_node.target
-        _assign_attr(fused_bias, m, str(bias_attr_name), _AttrKind.PARAMETER)
-    else:
-        bias_attr_name = weight_attr_name + "_bias"
-        _assign_attr(fused_bias, m, bias_attr_name, _AttrKind.PARAMETER)
-        with m.graph.inserting_before(conv_node):
-            get_bias_node = m.graph.get_attr(bias_attr_name)
-        if "val" in conv_node.meta:
-            get_bias_node.meta["val"] = conv_node.meta["val"].fake_mode.from_tensor(
-                fused_bias,
-                static_shapes=True,
-            )
-        # NOTE: here we assume the bias of conv is not quantized!
-        conv_args[2] = get_bias_node
-    conv_node.args = tuple(conv_args)
+    _assign_fused_conv_parameters(
+        conv_node, conv_weight_node, conv_bias_node, fused_weight, fused_bias, m
+    )
 
     if replacement_node is None:
         replacement_node = conv_node
@@ -981,7 +1008,7 @@ def _is_contiguous_or_clone_node(n: Node) -> bool:
 
 
 def _get_conv_bn_fusion_nodes(bn_node: Node) -> Optional[tuple[Node, Node]]:
-    bn_input = bn_node.args[0]
+    bn_input = _get_all_arguments_as_kwargs(bn_node)["input"]
     if not isinstance(bn_input, Node):
         return None
     if _is_aten_or_core_aten_bn_foldable_conv_node(bn_input):
@@ -1012,7 +1039,142 @@ def _get_conv_bn_fusion_nodes(bn_node: Node) -> Optional[tuple[Node, Node]]:
 
 
 # fuse conv bn weights, inplace modification of the graph_module and graph
-def _fuse_conv_bn_(m: GraphModule) -> None:
+def _batch_norm_output(bn_node: Node) -> Optional[Node]:
+    """The normalized output, if nothing reads the other batch norm outputs."""
+    bn_args = _get_all_arguments_as_kwargs(bn_node)
+    if bn_args.get("training", False):
+        return None
+    if bn_node.target == torch.ops.aten.batch_norm.default:
+        return bn_node
+    outputs = list(bn_node.users)
+    if any(user.target != operator.getitem for user in outputs):
+        return None
+    normalized = [user for user in outputs if user.args[1] == 0]
+    if len(normalized) != 1 or any(user.users for user in outputs if user.args[1]):
+        return None
+    return normalized[0]
+
+
+def _get_bn_conv_fusion_nodes(bn_node: Node) -> Optional[tuple[Node, Node]]:
+    """The conv a batch norm feeding it folds into, and the node the conv reads
+    the batch norm's output from.
+
+    ``conv(W, x * scale + shift) = conv(W * scale, x) + sum(W * shift)`` only
+    holds for a conv that pads nothing, since a padded one reads zeros the batch
+    norm would have shifted. So the batch norm's output has to feed nothing but
+    the input of a conv1d, conv2d, conv3d or non-transposed ``aten.convolution``
+    with no padding and one group. The conv's weight and bias are overwritten in
+    place, so nothing else may read them, and the batch norm's parameters have to
+    be constants.
+    """
+    bn_output = _batch_norm_output(bn_node)
+    if bn_output is None or len(bn_output.users) != 1:
+        return None
+    bn_args = _get_all_arguments_as_kwargs(bn_node)
+    for name in ("running_mean", "running_var"):
+        stat = bn_args[name]
+        if not isinstance(stat, Node) or stat.op != "get_attr":
+            return None
+    for name in ("weight", "bias"):
+        param = bn_args[name]
+        if param is not None and (
+            not isinstance(param, Node) or param.op != "get_attr"
+        ):
+            return None
+    conv_node = next(iter(bn_output.users))
+    if not _is_aten_or_core_aten_bn_foldable_conv_node(conv_node):
+        return None
+    if _is_conv_transpose_node(conv_node):
+        return None
+    conv_args = _get_all_arguments_as_kwargs(conv_node)
+    if conv_args["input"] is not bn_output:
+        return None
+    padding = conv_args["padding"]
+    no_padding = padding == "valid" if isinstance(padding, str) else not any(padding)
+    if not no_padding or conv_args["groups"] != 1:
+        return None
+    for param in (conv_args["weight"], conv_args["bias"]):
+        if param is None:
+            continue
+        if (
+            not isinstance(param, Node)
+            or param.op != "get_attr"
+            or len(param.users) != 1
+        ):
+            return None
+        if len(conv_node.graph.find_nodes(op="get_attr", target=param.target)) != 1:
+            return None
+    input_val = bn_args["input"].meta.get("val")
+    weight_val = conv_args["weight"].meta.get("val")
+    if (
+        isinstance(input_val, torch.Tensor)
+        and isinstance(weight_val, torch.Tensor)
+        and input_val.ndim != weight_val.ndim
+    ):
+        return None
+    return conv_node, bn_output
+
+
+@torch.no_grad()
+def _fuse_bn_conv_weights(
+    conv_w: torch.Tensor,
+    conv_b: torch.Tensor | None,
+    bn_rm: torch.Tensor,
+    bn_rv: torch.Tensor,
+    bn_eps: float,
+    bn_w: torch.Tensor | None,
+    bn_b: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    scale = torch.rsqrt(bn_rv + bn_eps)
+    if bn_w is not None:
+        scale = scale * bn_w
+    shift = -bn_rm * scale
+    if bn_b is not None:
+        shift = shift + bn_b
+    channels = (1, -1) + (1,) * (conv_w.ndim - 2)
+    fused_w = conv_w * scale.reshape(channels)
+    fused_b = (conv_w * shift.reshape(channels)).sum(dim=tuple(range(1, conv_w.ndim)))
+    if conv_b is not None:
+        fused_b = fused_b + conv_b
+    bias_dtype = conv_b.dtype if conv_b is not None else conv_w.dtype
+    return fused_w.to(dtype=conv_w.dtype), fused_b.to(dtype=bias_dtype)
+
+
+def _fold_bn_weights_into_consumer_conv_node(
+    bn_node: Node, conv_node: Node, bn_output: Node, m: GraphModule
+) -> None:
+    """Fold ``bn_node`` into the conv it feeds and bypass it."""
+    conv_args = _get_all_arguments_as_kwargs(conv_node)
+    conv_weight_node = conv_args["weight"]
+    conv_bias_node = conv_args["bias"]
+    assert isinstance(conv_weight_node, Node)
+    assert conv_bias_node is None or isinstance(conv_bias_node, Node)
+    conv_w = _get_tensor_constant_from_node(conv_weight_node, m)
+    conv_b = _get_tensor_constant_from_node(conv_bias_node, m)
+
+    bn_args = _get_all_arguments_as_kwargs(bn_node)
+    bn_w, bn_b, bn_rm, bn_rv = (
+        _get_tensor_constant_from_node(bn_args[name], m)
+        for name in ("weight", "bias", "running_mean", "running_var")
+    )
+    bn_eps = bn_args["eps"]
+
+    fused_w, fused_b = _fuse_bn_conv_weights(
+        conv_w, conv_b, bn_rm, bn_rv, bn_eps, bn_w, bn_b
+    )
+
+    _assign_fused_conv_parameters(
+        conv_node,
+        conv_weight_node,
+        conv_bias_node,
+        torch.nn.Parameter(fused_w, conv_w.requires_grad),
+        torch.nn.Parameter(fused_b, conv_w.requires_grad),
+        m,
+    )
+    conv_node.replace_input_with(bn_output, bn_args["input"])
+
+
+def _fuse_conv_bn_(m: GraphModule, *, fuse_bn_conv: bool = False) -> None:
     has_bn = any(_is_bn_node(n) for n in m.graph.nodes)
     if not has_bn:
         return
@@ -1028,10 +1190,17 @@ def _fuse_conv_bn_(m: GraphModule) -> None:
         bn_node = n
         fusion_nodes = _get_conv_bn_fusion_nodes(bn_node)
         if fusion_nodes is None:
+            if not fuse_bn_conv:
+                continue
+            # A batch norm with no conv before it may fold into the one after it.
+            consumer_nodes = _get_bn_conv_fusion_nodes(bn_node)
+            if consumer_nodes is not None:
+                _fold_bn_weights_into_consumer_conv_node(bn_node, *consumer_nodes, m)
             continue
         conv_node, replacement_node = fusion_nodes
-        conv_weight_node = conv_node.args[1]
-        conv_bias_node = conv_node.args[2] if len(conv_node.args) > 2 else None
+        conv_args = _get_all_arguments_as_kwargs(conv_node)
+        conv_weight_node = conv_args["weight"]
+        conv_bias_node = conv_args["bias"]
         fold_bn_weights_into_conv_node(
             conv_node,
             conv_weight_node,
