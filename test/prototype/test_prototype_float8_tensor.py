@@ -602,5 +602,82 @@ class TestFloat8StaticActivation(TorchAOIntegrationTestCase):
                 self.assertEqual(output.dtype, dtype)
 
 
+class TestFloat8StaticActivationExtraReprGolden(common_utils.TestCase):
+    """Golden reprs for the two FP8 static patch sites (RFC ao#5039 PR-B).
+
+    Strings captured from the pre-refactor inline assignments; the refactor
+    must keep repr() character-for-char identical. Runs on CPU.
+    """
+
+    def test_direct_path_extra_repr_golden(self):
+        """Covers the step=None (direct quantization) branch site."""
+        torch.manual_seed(0)
+        m = torch.nn.Linear(64, 128, bias=True, dtype=torch.bfloat16)
+        x = torch.randn(2, 64, dtype=torch.bfloat16)
+        y_ref = m(x).detach().clone()
+
+        config = Float8StaticActivationFloat8WeightConfig(
+            act_quant_scale=torch.tensor([[1.0]], dtype=torch.float32),
+            granularity=PerTensor(),
+        )
+        quantize_(m, config)
+
+        assert isinstance(m.weight, PrototypeFloat8Tensor)
+        assert repr(m) == (
+            "Linear(in_features=64, out_features=128, "
+            "weight=PrototypeFloat8Tensor("
+            "self.act_quant_kwargs=QuantizeTensorToFloat8Kwargs("
+            "float8_dtype=torch.float8_e4m3fn, granularity=PerTensor(), "
+            "mm_config=Float8MMConfig(emulate=False, use_fast_accum=True, "
+            "pad_inner_dim=False), hp_value_lb=None, hp_value_ub=None, "
+            "kernel_preference=<KernelPreference.AUTO: 'auto'>), "
+            "self.block_size=[128, 64], "
+            "self.mm_config=Float8MMConfig(emulate=False, use_fast_accum=True, "
+            "pad_inner_dim=False), self.scale.shape=torch.Size([1, 1]), "
+            "self.kernel_preference=<KernelPreference.AUTO: 'auto'>))"
+        )
+        assert compute_error(y_ref, m(x)) > 15.0
+
+    def test_convert_path_extra_repr_golden(self):
+        """Covers the step=convert branch site (freshly created Linear)."""
+        torch.manual_seed(0)
+        model = torch.nn.Sequential(
+            torch.nn.Linear(64, 128, bias=True, dtype=torch.bfloat16)
+        )
+        x = torch.randn(2, 64, dtype=torch.bfloat16)
+        y_ref = model(x).detach().clone()
+
+        quantize_(
+            model,
+            Float8StaticActivationFloat8WeightConfig(
+                step="prepare", granularity=PerTensor()
+            ),
+        )
+        with torch.no_grad():
+            model(x)  # calibration
+        quantize_(
+            model,
+            Float8StaticActivationFloat8WeightConfig(
+                step="convert", granularity=PerTensor()
+            ),
+        )
+
+        assert isinstance(model[0].weight, PrototypeFloat8Tensor)
+        assert repr(model[0]) == (
+            "Linear(in_features=64, out_features=128, "
+            "weight=PrototypeFloat8Tensor("
+            "self.act_quant_kwargs=QuantizeTensorToFloat8Kwargs("
+            "float8_dtype=torch.float8_e4m3fn, granularity=PerTensor(), "
+            "mm_config=Float8MMConfig(emulate=False, use_fast_accum=True, "
+            "pad_inner_dim=False), hp_value_lb=None, hp_value_ub=None, "
+            "kernel_preference=<KernelPreference.AUTO: 'auto'>), "
+            "self.block_size=[128, 64], "
+            "self.mm_config=Float8MMConfig(emulate=False, use_fast_accum=True, "
+            "pad_inner_dim=False), self.scale.shape=torch.Size([1, 1]), "
+            "self.kernel_preference=<KernelPreference.AUTO: 'auto'>))"
+        )
+        assert compute_error(y_ref, model(x)) > 15.0
+
+
 if __name__ == "__main__":
     common_utils.run_tests()

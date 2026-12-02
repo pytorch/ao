@@ -528,3 +528,37 @@ def test_bmm_nvfp4():
     y = model(x)
     y_sqnr = compute_error(y_ref, y)
     assert y_sqnr > 15.0
+
+
+def test_mxfp8_inference_extra_repr_golden():
+    """Golden repr for the `_mx_inference_linear_transform` patch site (RFC ao#5039 PR-B).
+
+    The string was captured from the pre-refactor inline assignment; the
+    refactor must keep repr() character-for-char identical.
+    """
+    torch.manual_seed(0)
+    m = nn.Linear(64, 128, bias=True, dtype=torch.bfloat16)
+    x = torch.randn(2, 64, dtype=torch.bfloat16)
+    y_ref = m(x).detach().clone()
+
+    quantize_(
+        m,
+        config=MXDynamicActivationMXWeightConfig(
+            kernel_preference=KernelPreference.EMULATED,
+            swizzled_type=SwizzleType.NO_SWIZZLE,
+        ),
+    )
+
+    assert repr(m) == (
+        "Linear(in_features=64, out_features=128, bias=True, "
+        "weight=MXTensor(self.elem_dtype=torch.float8_e4m3fn, self.block_size=32, "
+        "self.orig_dtype=torch.bfloat16, "
+        "self.kernel_preference=<KernelPreference.EMULATED: 'emulated'>, "
+        "self.act_quant_kwargs=QuantizeTensorToMXKwargs("
+        "elem_dtype=torch.float8_e4m3fn, block_size=32, "
+        "scaling_mode=<ScaleCalculationMode.RCEIL: 'rceil'>, "
+        "kernel_preference=<KernelPreference.EMULATED: 'emulated'>, "
+        "is_swizzled_scales=False)))"
+    )
+    y_sqnr = compute_error(y_ref, m(x))
+    assert y_sqnr > 15.0
