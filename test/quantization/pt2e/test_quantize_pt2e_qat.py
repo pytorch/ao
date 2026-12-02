@@ -20,6 +20,7 @@ from torch.ao.quantization.qconfig import (
     default_symmetric_qnnpack_qat_qconfig,
 )
 from torch.ao.quantization.quantize_fx import prepare_qat_fx
+from torch.nn.utils.fusion import fuse_conv_bn_weights
 from torch.testing._internal.common_cuda import TEST_CUDA
 from torch.testing._internal.common_quantization import (
     NodeSpec as ns,
@@ -1021,6 +1022,91 @@ class TestQuantizePT2EQAT_ConvBn_Base(PT2EQATTestCase):
     def test_qat_conv_after_decomposition(self):
         """A decomposed conv without a batch norm has nothing to fuse."""
         self.assertEqual(self._qat_warnings_after_decomposition(False, True), [])
+
+    def test_qat_conv_bn_fusion_custom_bn_args(self):
+        """
+        Test that the QAT numerics with a custom batchnorm eps and momentum match
+        those of FX graph mode quantization, both after prepare and after convert.
+        """
+        m = self._get_conv_bn_model()
+        m.bn.eps = 0.1
+        m.bn.momentum = 0.01
+        self._verify_symmetric_xnnpack_qat_numerics(m, self.example_inputs)
+
+    def test_qat_conv_bn_custom_bn_literal_args(self):
+        """
+        Test that the batchnorm eps and momentum are preserved in the fused QAT
+        subgraph, including in `running_std = sqrt(running_var + eps)`, and across
+        `move_exported_model_to_eval` and `move_exported_model_to_train`.
+        """
+        eps, momentum = 0.1, 0.01
+
+        def _verify_bn_literal_args(m: torch.fx.GraphModule, training: bool):
+            (bn_node,) = [
+                n
+                for n in m.graph.nodes
+                if n.target == torch.ops.aten.batch_norm.default
+            ]
+            # input, weight, bias, running_mean, running_var, training, momentum, eps
+            self.assertEqual(bn_node.args[5:8], (training, momentum, eps))
+            (add_node,) = [
+                n
+                for n in m.graph.nodes
+                if n.target == torch.ops.aten.add.Tensor
+                and n.args[0] is bn_node.args[4]
+            ]
+            self.assertEqual(add_node.args[1], eps)
+
+        for has_conv_bias in [True, False]:
+            for transpose in [True, False]:
+                m = self._get_conv_bn_model(
+                    has_conv_bias=has_conv_bias, transpose=transpose
+                )
+                m.bn.eps = eps
+                m.bn.momentum = momentum
+                m = torch.export.export(m, self.example_inputs, strict=True).module()
+                quantizer = XNNPACKQuantizer()
+                quantizer.set_global(get_symmetric_quantization_config(is_qat=True))
+                m = prepare_qat_pt2e(m, quantizer)
+                _verify_bn_literal_args(m, training=True)
+                torchao.quantization.pt2e.move_exported_model_to_eval(m)
+                _verify_bn_literal_args(m, training=False)
+                torchao.quantization.pt2e.move_exported_model_to_train(m)
+                _verify_bn_literal_args(m, training=True)
+
+    def test_qat_conv_bn_convert_custom_bn_eps(self):
+        """
+        Test that `convert_pt2e` folds batchnorm into conv with the batchnorm's eps.
+        """
+        for has_conv_bias in [True, False]:
+            for transpose in [True, False]:
+                m = self._get_conv_bn_model(
+                    has_conv_bias=has_conv_bias, transpose=transpose
+                )
+                m.bn.eps = 0.1
+                with torch.no_grad():
+                    m.bn.running_var.copy_(torch.tensor([1e-3, 0.1, 1.0]))
+                exported = torch.export.export(
+                    m, self.example_inputs, strict=True
+                ).module()
+                quantizer = XNNPACKQuantizer()
+                quantizer.set_global(get_symmetric_quantization_config(is_qat=True))
+                converted = convert_pt2e(prepare_qat_pt2e(exported, quantizer))
+                (expected_weight, expected_bias) = fuse_conv_bn_weights(
+                    m.conv.weight,
+                    m.conv.bias,
+                    m.bn.running_mean,
+                    m.bn.running_var,
+                    m.bn.eps,
+                    m.bn.weight,
+                    m.bn.bias,
+                    transpose=transpose,
+                )
+                bias_name = "conv.bias" if has_conv_bias else "conv.weight_bias"
+                self.assertEqual(
+                    converted.get_parameter("conv.weight"), expected_weight
+                )
+                self.assertEqual(converted.get_parameter(bias_name), expected_bias)
 
 
 @skipIfNoQNNPACK

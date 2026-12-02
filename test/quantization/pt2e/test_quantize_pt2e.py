@@ -2550,6 +2550,30 @@ class TestQuantizePT2E(PT2EQuantizationTestCase):
         self.assertTrue(bn_node is not None)
         self.assertTrue(bn_node.args[5])
 
+    def test_move_exported_model_bn_custom_bn_args(self):
+        """
+        Test that `move_exported_model_to_eval` and `move_exported_model_to_train`
+        preserve the eps and momentum of batchnorm, without QAT.
+        """
+        m = torch.nn.Sequential(torch.nn.BatchNorm2d(3, eps=0.1, momentum=0.01))
+        example_inputs = (torch.randn(1, 3, 3, 3),)
+        m = torch.export.export(m.train(), example_inputs, strict=True).module()
+
+        def _verify_bn_literal_args(training: bool):
+            (bn_node,) = [
+                n
+                for n in m.graph.nodes
+                if n.target == torch.ops.aten.batch_norm.default
+            ]
+            # input, weight, bias, running_mean, running_var, training, momentum, eps
+            self.assertEqual(bn_node.args[5:8], (training, 0.01, 0.1))
+
+        _verify_bn_literal_args(training=True)
+        torchao.quantization.pt2e.move_exported_model_to_eval(m)
+        _verify_bn_literal_args(training=False)
+        torchao.quantization.pt2e.move_exported_model_to_train(m)
+        _verify_bn_literal_args(training=True)
+
     def test_disallow_eval_train(self):
         m = TestHelperModules.ConvWithBNRelu(relu=True)
         example_inputs = (torch.rand(3, 3, 5, 5),)
