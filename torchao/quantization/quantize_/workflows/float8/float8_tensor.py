@@ -18,7 +18,6 @@ from torchao.float8.inference import (
     _is_1_128_scaled,
     _is_128_128_scaled,
     _is_rowwise_scaled,
-    _is_tensorwise_scaled,
     _slice_scale_for_dimension,
     addmm_float8_unwrapped_inference,
     preprocess_data,
@@ -364,13 +363,6 @@ def _float8_addmm_impl(
 
         if weight_tensor.kernel_preference == KernelPreference.AUTO:
             kernel_choice = "torch"
-            if (
-                _is_mslk_available()
-                and is_sm_at_least_90()
-                and (not _is_128_128_scaled(weight_tensor))
-                and not _is_tensorwise_scaled(weight_tensor)
-            ):
-                kernel_choice = "mslk"
         elif weight_tensor.kernel_preference == KernelPreference.MSLK:
             kernel_choice = "mslk"
         else:
@@ -380,33 +372,11 @@ def _float8_addmm_impl(
             kernel_choice = "torch"
 
         if kernel_choice == "mslk":
-            assert _is_mslk_available(), "Expected mslk package to be installed"
-            assert is_sm_at_least_90(), "Expected SM90+ for mslk"
-            mm_config = weight_tensor.mm_config
-            assert mm_config is not None
-            assert not _is_128_128_scaled(weight_tensor), "unimplemented"
-
-            xq = input_tensor.qdata.reshape(-1, input_tensor.qdata.shape[-1])
-            if _is_rowwise_scaled(weight_tensor.t()):
-                assert _is_rowwise_scaled(input_tensor), (
-                    "Input tensor must be rowwise block size"
-                )
-                res = torch.ops.mslk.f8f8bf16_rowwise(
-                    xq,
-                    weight_tensor.qdata.t(),
-                    input_tensor.scale,
-                    weight_tensor.scale.t(),
-                    bias=bias,
-                    use_fast_accum=mm_config.use_fast_accum,
-                ).reshape(out_shape)
-            else:
-                assert _is_tensorwise_scaled(weight_tensor)
-                assert _is_tensorwise_scaled(input_tensor)
-                raise NotImplementedError(
-                    "torch.ops.mslk.f8f8bf16 (tensorwise-scaled MSLK gemm) is no "
-                    "longer supported. Please use KernelPreference.TORCH instead."
-                )
-            return res
+            raise NotImplementedError(
+                "MSLK fp8 gemms (torch.ops.mslk.f8f8bf16_rowwise, "
+                "torch.ops.mslk.f8f8bf16) are no longer supported. Please use "
+                "KernelPreference.AUTO or KernelPreference.TORCH instead."
+            )
         else:
             assert kernel_choice == "torch"
             scaled_mm_config = weight_tensor.mm_config
@@ -479,11 +449,20 @@ def _(func, types, args, kwargs):
         f"Don't expect to reach here with an override other than weight currently, {type(input_tensor)} {type(weight_tensor)}"
     )
 
-    kernel_preference = weight_tensor.kernel_preference
-    assert kernel_preference != KernelPreference.TORCH, "bmm is not supported for TORCH"
-    assert _is_mslk_available(), "bmm is not supported when mslk is not installed"
+    if weight_tensor.kernel_preference == KernelPreference.MSLK:
+        raise NotImplementedError(
+            "MSLK fp8 bmm (torch.ops.mslk.f8f8bf16_rowwise_batched) is no longer "
+            "supported. Please use KernelPreference.AUTO or KernelPreference.TORCH "
+            "instead."
+        )
+    # Rowwise F.scaled_grouped_mm is not currently supported on SM100+:
+    #   Arch conditional MMA instruction used without targeting sm90a
+    #   compute capability. Aborting.
+    if is_sm_at_least_100():
+        raise NotImplementedError(
+            "fp8 bmm (rowwise F.scaled_grouped_mm) is not currently supported on SM100+"
+        )
 
-    orig_act_size = input_tensor.size()
     act_quant_kwargs = weight_tensor.act_quant_kwargs
     if act_quant_kwargs is not None:
         input_tensor = _choose_quant_func_and_quantize_tensor(
@@ -507,16 +486,19 @@ def _(func, types, args, kwargs):
             and input_tensor.block_size[-1] == input_tensor.shape[-1]
         ), "bmm only works for per row activation quantization"
 
-        orig_out_features = b_data.shape[-1]
-
-        res = torch.ops.mslk.f8f8bf16_rowwise_batched(
+        mm_config = weight_tensor.mm_config
+        assert mm_config is not None
+        # b_data: (B, K, N), b_scale: (B, 1, N); mat_b must be column-major
+        res = scaled_grouped_mm(
             a_data,
-            b_data.transpose(-2, -1).contiguous(),
-            a_scale,
-            b_scale.transpose(-2, -1),
-            b_scale,
+            b_data.transpose(-2, -1).contiguous().transpose(-2, -1),
+            scale_a=a_scale.squeeze(-1),
+            scale_recipe_a=ScalingType.RowWise,
+            scale_b=b_scale.squeeze(-2),
+            scale_recipe_b=ScalingType.RowWise,
+            output_dtype=input_tensor.dtype,
+            use_fast_accum=mm_config.use_fast_accum,
         )
-        res = res.reshape(*orig_act_size[:-1], orig_out_features)
     else:
         raise NotImplementedError(
             "bmm only support float8 dynamic activation + float8 weight"
