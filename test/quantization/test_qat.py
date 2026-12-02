@@ -3769,11 +3769,7 @@ class TestQAT(TestCase):
         in high precision; forward is a high precision matmul over the
         weight fake quantized to the MX grid (covers W4A16 and W8A16
         shapes), and backward keeps the STE semantics of the dual-sided
-        path.
-
-        The weight-only path only uses pure torch ops (to_mx, dequantize,
-        addmm/mm) and does not go through _addmm_mx_dispatch, but it follows
-        the cuda-only convention of the other MX tests in this file."""
+        path."""
         from torchao.prototype.mx_formats.mx_tensor import MXTensor
         from torchao.prototype.qat import MXFakeQuantizeConfig, MXFakeQuantizedLinear
 
@@ -3830,9 +3826,7 @@ class TestQAT(TestCase):
 
         grad_output_2d = grad_output.view(-1, grad_output.shape[-1])
         grad_input_ref = torch.mm(grad_output_2d, w_ref).view(*x.shape)
-        grad_weight_ref = torch.mm(
-            grad_output_2d.t(), x.detach().view(-1, K)
-        )
+        grad_weight_ref = torch.mm(grad_output_2d.t(), x.detach().view(-1, K))
         torch.testing.assert_close(x.grad, grad_input_ref, rtol=0, atol=0)
         torch.testing.assert_close(
             mx_linear.weight.grad, grad_weight_ref, rtol=0, atol=0
