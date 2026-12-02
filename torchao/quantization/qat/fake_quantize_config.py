@@ -241,7 +241,13 @@ class IntxFakeQuantizeConfig(FakeQuantizeConfigBase):
             resolved_quant_min, resolved_quant_max = dtype_qmin, dtype_qmax
         elif quant_min is None or quant_max is None:
             raise ValueError("`quant_min` and `quant_max` must be set together")
-        elif dtype != torch.int32:
+        elif dtype != torch.int32 and (quant_min, quant_max) != (
+            dtype_qmin,
+            dtype_qmax,
+        ):
+            # Round-tripping a config through config_to_dict / config_from_dict
+            # passes back the bounds that were resolved for this dtype; accept
+            # those and only reject a genuinely custom range.
             raise ValueError(
                 "An explicit quantization range is only supported for torch.int32"
             )

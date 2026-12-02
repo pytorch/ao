@@ -28,6 +28,7 @@ from torchao.prototype.moe_training.config import (
     MXFP8TrainingOpConfig,
 )
 from torchao.prototype.mx_formats import MXDynamicActivationMXWeightConfig
+from torchao.prototype.qat import MXFakeQuantizeConfig
 from torchao.quantization import (
     PerBlock,
     PerGroup,
@@ -103,6 +104,16 @@ configs = [
     ),
     MXFP8TrainingOpConfig(),
     Float8TrainingOpConfig(),
+    QATConfig(
+        weight_config=IntxFakeQuantizeConfig(torch.int4, group_size=32),
+        activation_config=IntxFakeQuantizeConfig(
+            torch.int8, "per_token", is_symmetric=False
+        ),
+    ),
+    QATConfig(
+        activation_config=MXFakeQuantizeConfig(),
+        weight_config=MXFakeQuantizeConfig(),
+    ),
 ]
 
 

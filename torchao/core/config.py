@@ -216,6 +216,7 @@ ALLOWED_AO_MODULES = {
     "torchao.quantization.quantize_.common",
     "torchao.quantization.quantize_.workflows",
     "torchao.quantization.qat",
+    "torchao.prototype.qat",
     "torchao.prototype.moe_training.config",
 }
 
