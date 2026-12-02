@@ -140,6 +140,41 @@ class TestIntxUnpackedToInt8Tensor(TestCase):
         res = dummy(input)
         assert compute_error(res, res_ref) > 15
 
+    def test_slice_bounds(self):
+        linear = torch.nn.Linear(256, 256, bias=False, dtype=torch.bfloat16)
+        quantize_(linear, self.config)
+        w = linear.weight
+        w_dq = w.dequantize()
+
+        cases = [
+            (slice(None), slice(None)),
+            (slice(None), slice(32, None)),
+            (slice(64, None), slice(None)),
+            (slice(None), slice(-64, None)),
+            (slice(None), slice(None, -64)),
+            (slice(None), slice(-128, -32)),
+            (slice(None), slice(None, 1000)),
+            (slice(None), slice(-1000, 64)),
+        ]
+        for row_slice, col_slice in cases:
+            sliced = w[row_slice, col_slice]
+            self.assertEqual(sliced.dequantize(), w_dq[row_slice, col_slice])
+
+        full = torch.ops.aten.slice.Tensor(w, 1)
+        self.assertEqual(full.dequantize(), w_dq)
+
+        for empty in [w[:, :0], w[:, 256:], w[:, 64:64]]:
+            self.assertEqual(empty.shape, (256, 0))
+            self.assertEqual(empty.qdata.shape, (256, 0))
+            self.assertEqual(empty.scale.shape, (256, 0))
+            self.assertEqual(empty.zero_point.shape, (256, 0))
+            self.assertEqual(empty.dequantize().shape, (256, 0))
+
+        with self.assertRaises(AssertionError):
+            _ = w[:, 16:]
+        with self.assertRaises(AssertionError):
+            _ = w[:, :-16]
+
     def test_slice_and_copy_(self):
         device = "cpu"
         l = torch.nn.Linear(1024, 1024).to(device).to(torch.bfloat16)
