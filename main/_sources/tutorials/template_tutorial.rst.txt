@@ -67,11 +67,11 @@ Example code (the output below is generated automatically):
 
  .. code-block:: none
 
-    tensor([[0.5040, 0.7336, 0.4685],
-            [0.6885, 0.4257, 0.5215],
-            [0.8893, 0.0093, 0.8899],
-            [0.6343, 0.4725, 0.3548],
-            [0.4358, 0.3486, 0.2328]])
+    tensor([[0.3035, 0.7481, 0.9387],
+            [0.9976, 0.9783, 0.2697],
+            [0.8051, 0.5404, 0.4500],
+            [0.7747, 0.3870, 0.6736],
+            [0.3098, 0.9236, 0.6099]])
 
 
 
@@ -101,7 +101,7 @@ Further Reading
 
 .. rst-class:: sphx-glr-timing
 
-   **Total running time of the script:** ( 0 minutes  0.004 seconds)
+   **Total running time of the script:** ( 0 minutes  0.003 seconds)
 
 
 .. _sphx_glr_download_tutorials_template_tutorial.py:
