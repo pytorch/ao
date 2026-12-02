@@ -4,6 +4,8 @@
 # This source code is licensed under the BSD 3-Clause license found in the
 # LICENSE file in the root directory of this source tree.
 
+from contextlib import contextmanager
+
 import pytest
 import torch
 
@@ -13,12 +15,12 @@ from packaging import version
 from torchao.float8.config import e4m3_dtype
 from torchao.float8.float8_utils import compute_error
 from torchao.prototype.blockwise_fp8_training.kernels import (
-    EPS,
     torch_blockwise_scale_act_quant_lhs,
     torch_blockwise_scale_act_quant_rhs,
     torch_blockwise_scale_weight_quant,
     triton_fp8_blockwise_act_quant_lhs,
     triton_fp8_blockwise_act_quant_rhs,
+    triton_fp8_blockwise_act_quant_rhs_kernel,
     triton_fp8_blockwise_act_quant_transposed_lhs,
     triton_fp8_blockwise_act_quant_transposed_lhs_kernel,
     triton_fp8_blockwise_weight_quant_rhs,
@@ -38,6 +40,23 @@ BLOCKWISE_SIZE_MNK = [
     (26, 18944, 1664),
     (67, 6656, 1408),
 ]
+
+
+@contextmanager
+def _pinned_num_groups(kern, num_groups: int):
+    """Pin the autotuner to a single NUM_GROUPS config for the duration.
+
+    Wrappers take NUM_GROUPS from @triton.autotune, so exercising a specific
+    group count through the public entry point requires shrinking the configs.
+    """
+    orig_configs = kern.configs
+    kern.configs = [c for c in orig_configs if c.kwargs["NUM_GROUPS"] == num_groups][:1]
+    kern.cache.clear()
+    try:
+        yield
+    finally:
+        kern.configs = orig_configs
+        kern.cache.clear()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
@@ -235,15 +254,12 @@ def test_triton_quantize_fp8_act_quant_transposed_lhs(M, K, block_size: int):
 )
 @pytest.mark.parametrize("num_groups", [2, 16, 128])
 def test_triton_quantize_fp8_act_quant_transposed_lhs_wide_k(num_groups: int):
-    """Regression test for the K axis being mapped onto gridY.
+    """Regression test for the K axis overflowing gridY.
 
     The activation-gradient of a 70B-class lm_head is an (M=128, K=152064)
-    tensor. With NUM_GROUPS=2 the K axis needs cdiv(152064, 2) = 76032 program
-    tiles; CUDA caps gridY at 65535, so this shape failed to launch with
-    "Triton Error [CUDA]: invalid argument" before K was moved to gridX.
-
-    The wrapper does not forward NUM_GROUPS (it comes from @triton.autotune), so
-    call the underlying jit function directly to pin the config.
+    tensor; with NUM_GROUPS=2 the K axis needs cdiv(152064, 2) = 76032 tiles,
+    over CUDA's 65535 gridY cap. Pin the autotune config and go through the
+    public wrapper so the production launch path is exercised.
     """
     device = "cuda"
     block_size = 128
@@ -251,36 +267,13 @@ def test_triton_quantize_fp8_act_quant_transposed_lhs_wide_k(num_groups: int):
 
     x = torch.randn(M, K, device=device)
 
-    kern = triton_fp8_blockwise_act_quant_transposed_lhs_kernel
-    fn = getattr(kern, "fn", kern)  # unwrap the autotuned kernel
-
-    m_blocks = triton.cdiv(M, block_size)
-    # Same output layout the wrapper produces: y is (K, M) and the scales are
-    # (K, M // block_size) in column-major order.
-    triton_fp8 = torch.empty(K, M, dtype=e4m3_dtype, device=device)
-    triton_scale = torch.empty(
-        K, m_blocks, dtype=torch.float32, device=device
-    ).as_strided((K, m_blocks), (1, K))
-
-    # K -> gridX, M -> gridY (the fixed mapping).
-    grid = (triton.cdiv(K, num_groups), triton.cdiv(M, block_size))
-    fn[grid](
-        x,
-        x.stride(0),
-        x.stride(1),
-        triton_fp8,
-        triton_fp8.stride(0),
-        triton_fp8.stride(1),
-        triton_scale,
-        triton_scale.stride(0),
-        triton_scale.stride(1),
-        M,
-        K=K,
-        BLOCK_SIZE=block_size,
-        NUM_GROUPS=num_groups,
-        EPS=EPS,
-        FP8_MAX=torch.finfo(e4m3_dtype).max,
-    )
+    with _pinned_num_groups(
+        triton_fp8_blockwise_act_quant_transposed_lhs_kernel, num_groups
+    ):
+        triton_fp8, triton_scale = triton_fp8_blockwise_act_quant_transposed_lhs(
+            x,
+            block_size=block_size,
+        )
     torch.cuda.synchronize()
 
     ref_fp8, ref_scale = torch_blockwise_scale_act_quant_lhs(
@@ -288,6 +281,53 @@ def test_triton_quantize_fp8_act_quant_transposed_lhs_wide_k(num_groups: int):
     )
 
     assert not triton_fp8.isnan().any(), "fp8 output must not contain NaNs"
+
+    torch.testing.assert_close(
+        triton_fp8.to(torch.float32),
+        ref_fp8.to(torch.float32),
+        atol=0,
+        rtol=0,
+        msg=f"Quantized tensors differ: max diff = {(triton_fp8.to(torch.float32) - ref_fp8.to(torch.float32)).abs().max().item()}",
+    )
+
+    torch.testing.assert_close(
+        triton_scale,
+        ref_scale,
+        atol=0,
+        rtol=0,
+        msg=f"Scales differ: max diff = {(triton_scale - ref_scale).abs().max().item()}",
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.skipif(
+    not (is_sm_at_least_90() or is_MI300() or is_MI350()),
+    reason="Requires FP8-capable GPU (CUDA SM90+, MI300, or MI350)",
+)
+@pytest.mark.parametrize("num_groups", [2, 16, 128])
+def test_triton_quantize_fp8_act_quant_rhs_wide_k(num_groups: int):
+    """Regression test for the rhs kernel's K axis overflowing gridY.
+
+    Same hazard as the transposed_lhs kernel: any linear with an inner
+    dimension above 131070 and NUM_GROUPS=2 exceeded the 65535 gridY cap.
+    """
+    device = "cuda"
+    block_size = 128
+    M, K = 128, 152064
+
+    x = torch.randn(M, K, device=device)
+
+    with _pinned_num_groups(triton_fp8_blockwise_act_quant_rhs_kernel, num_groups):
+        triton_fp8, triton_scale = triton_fp8_blockwise_act_quant_rhs(
+            x,
+            block_size=block_size,
+        )
+    torch.cuda.synchronize()
+
+    ref_fp8, ref_scale = torch_blockwise_scale_act_quant_rhs(x, block_size=block_size)
+
+    assert not triton_fp8.isnan().any(), "fp8 output must not contain NaNs"
+    assert not ref_fp8.isnan().any(), "fp8 output must not contain NaNs"
 
     torch.testing.assert_close(
         triton_fp8.to(torch.float32),

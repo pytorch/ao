@@ -588,8 +588,12 @@ def triton_fp8_blockwise_act_quant_rhs_kernel(
     EPS: tl.constexpr,
     FP8_MAX: tl.constexpr,
 ):
-    pid_m = tl.program_id(axis=0)
-    pid_k = tl.program_id(axis=1)
+    # Flatten the tile space onto gridX (2**31 - 1 blocks) — gridY/Z cap at
+    # 65535, which cdiv(K, NUM_GROUPS) can exceed with the wide K axis.
+    num_k_tiles = (K + NUM_GROUPS - 1) // NUM_GROUPS
+    pid = tl.program_id(axis=0)
+    pid_m = pid // num_k_tiles
+    pid_k = pid % num_k_tiles
 
     # Load (block_size x block_size) tile of x, where input is row major.
     # Each scaling group is (block_size x 1), but we load (block_size x block_size)
@@ -639,8 +643,7 @@ def triton_fp8_blockwise_act_quant_rhs(
 
     def grid(meta):
         return (
-            triton.cdiv(M, meta["BLOCK_SIZE"]),
-            triton.cdiv(K, meta["NUM_GROUPS"]),
+            triton.cdiv(M, meta["BLOCK_SIZE"]) * triton.cdiv(K, meta["NUM_GROUPS"]),
         )
 
     wrap_triton(triton_fp8_blockwise_act_quant_rhs_kernel)[grid](
@@ -686,16 +689,16 @@ def triton_fp8_blockwise_act_quant_transposed_lhs_kernel(
     # LHS operator the scales must be rowwise, we will be computing colwise scales on the
     # original data, then writing the scaled data rowwise.
     #
-    # K is the wide axis, so it must map onto gridX: CUDA allows up to 2**31-1
-    # blocks in X but only 65535 in Y/Z. With NUM_GROUPS as small as 2 the K-axis
-    # tile count reaches cdiv(152064, 2) = 76032 and would exceed the gridY limit.
-    pid_k = tl.program_id(axis=0)
-    pid_m = tl.program_id(axis=1)
+    # Flatten the tile space onto gridX (2**31 - 1 blocks) — gridY/Z cap at
+    # 65535, which cdiv(K, NUM_GROUPS) can exceed with the wide K axis.
+    num_k_tiles = (K + NUM_GROUPS - 1) // NUM_GROUPS
+    pid = tl.program_id(axis=0)
+    pid_m = pid // num_k_tiles
+    pid_k = pid % num_k_tiles
 
     # Load (block_size x num_groups) block of input, where input is row major.
     # We will be computing (block_size x 1) scaling factors (columns), and computing
-    # `num_groups` at a time, so we aren't parallelizing with 1 thread per column,
-    # which will fail to launch for large tensors, due to max block number of 65535.
+    # `num_groups` at a time, so we aren't parallelizing with 1 thread per column.
     m_offs = pid_m * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     k_offs = pid_k * NUM_GROUPS + tl.arange(0, NUM_GROUPS)
     x_offs = m_offs[:, None] * x_stride_dim_0 + k_offs[None, :] * x_stride_dim_1
@@ -748,11 +751,8 @@ def triton_fp8_blockwise_act_quant_transposed_lhs(
     )
 
     def grid(meta):
-        # K -> gridX (limit 2**31-1), M -> gridY (limit 65535). M here is the
-        # activation row block, cdiv(M, BLOCK_SIZE), which stays tiny.
         return (
-            triton.cdiv(K, meta["NUM_GROUPS"]),
-            triton.cdiv(M, meta["BLOCK_SIZE"]),
+            triton.cdiv(M, meta["BLOCK_SIZE"]) * triton.cdiv(K, meta["NUM_GROUPS"]),
         )
 
     wrap_triton(triton_fp8_blockwise_act_quant_transposed_lhs_kernel)[grid](
