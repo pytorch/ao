@@ -6,6 +6,8 @@
 
 # mypy: ignore-errors
 
+import unittest
+
 import torch
 import torch.nn as nn
 from torch.testing._internal.common_utils import TestCase
@@ -195,3 +197,7 @@ class TestDequantizeWeightConfigEndToEnd(TestCase):
         quantize_(m, Float8WeightOnlyConfig())
         self.assertIsInstance(m.weight, Float8Tensor)
         self.assertTrue(torch.equal(m(x), out_first))
+
+
+if __name__ == "__main__":
+    unittest.main()

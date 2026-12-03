@@ -1821,7 +1821,9 @@ def _unwrap_float8_linear(module: Float8Linear) -> nn.Linear:
 
 def dequantize_weight_(
     module: torch.nn.Module,
+    /,
     parameter_name: str = "weight",
+    *,
     output_dtype: Optional[torch.dtype] = None,
 ) -> nn.Module:
     """Revert a tensor-subclass wrapped weight back to a plain tensor, in place.
@@ -1842,6 +1844,7 @@ def dequantize_weight_(
     Returns:
         nn.Module: The same module.
     """
+    torch._C._log_api_usage_once("torchao.quantization.dequantize_weight_")
     param = getattr(module, parameter_name, None)
     if not isinstance(param, torch.nn.Parameter):
         return module
