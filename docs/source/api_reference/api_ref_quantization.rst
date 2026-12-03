@@ -14,6 +14,7 @@ Main Quantization APIs
     :nosignatures:
 
     quantize_
+    dequantize_weight_
     FqnToConfig
 
 Workflow Configs
