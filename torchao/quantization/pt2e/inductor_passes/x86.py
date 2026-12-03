@@ -3503,6 +3503,11 @@ def _decompose_bf16_dequant_out_dtype(graph: torch.fx.Graph) -> None:
             continue
         if node.kwargs.get("out_dtype") != torch.bfloat16:
             continue
+        # The patterns only take 8-bit inputs, and for those the result is the same
+        # whether the zero point is subtracted before or after the cast to bf16.
+        # dtype is the last positional argument of all three ops.
+        if node.args[-1] not in (torch.int8, torch.uint8):
+            continue
         with graph.inserting_before(node):
             dequant = graph.call_function(node.target, node.args)
             to_bf16 = graph.call_function(
