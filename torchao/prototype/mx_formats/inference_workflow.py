@@ -31,7 +31,11 @@ from torchao.quantization.quantize_.common.quantization_step import Quantization
 from torchao.quantization.transform_module import (
     register_quantize_module_handler,
 )
-from torchao.quantization.utils import _module_extra_repr, _quantization_type
+from torchao.quantization.utils import (
+    _module_extra_repr,
+    _patch_extra_repr,
+    _quantization_type,
+)
 from torchao.utils import is_sm_at_least_100
 
 
@@ -163,13 +167,11 @@ def _mx_inference_linear_transform(
         parameter_name,
         torch.nn.Parameter(quantized_weight, requires_grad=False),
     )
-    module.extra_repr = types.MethodType(
-        partial(
-            _module_extra_repr,
-            original_extra_repr=module.extra_repr,
-            parameter_name=parameter_name,
-        ),
+    _patch_extra_repr(
         module,
+        _module_extra_repr,
+        original_extra_repr=module.extra_repr,
+        parameter_name=parameter_name,
     )
     return module
 
