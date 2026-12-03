@@ -531,10 +531,10 @@ def test_bmm_nvfp4():
 
 
 def test_mxfp8_inference_extra_repr_golden():
-    """Golden repr for the `_mx_inference_linear_transform` patch site (RFC ao#5039 PR-B).
+    """Golden repr for the `_mx_inference_linear_transform` patch site.
 
-    The string was captured from the pre-refactor inline assignment; the
-    refactor must keep repr() character-for-char identical.
+    Captured from the pre-refactor inline assignment; repr() must stay
+    character-for-char identical.
     """
     torch.manual_seed(0)
     m = nn.Linear(64, 128, bias=True, dtype=torch.bfloat16)

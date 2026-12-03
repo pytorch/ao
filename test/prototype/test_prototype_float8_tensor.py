@@ -602,11 +602,28 @@ class TestFloat8StaticActivation(TorchAOIntegrationTestCase):
                 self.assertEqual(output.dtype, dtype)
 
 
-class TestFloat8StaticActivationExtraReprGolden(common_utils.TestCase):
-    """Golden reprs for the two FP8 static patch sites (RFC ao#5039 PR-B).
+# Golden repr shared by the step=None (direct) and step=convert patch sites;
+# captured from the pre-refactor inline assignments.
+_FP8_STATIC_GOLDEN_REPR = (
+    "Linear(in_features=64, out_features=128, "
+    "weight=PrototypeFloat8Tensor("
+    "self.act_quant_kwargs=QuantizeTensorToFloat8Kwargs("
+    "float8_dtype=torch.float8_e4m3fn, granularity=PerTensor(), "
+    "mm_config=Float8MMConfig(emulate=False, use_fast_accum=True, "
+    "pad_inner_dim=False), hp_value_lb=None, hp_value_ub=None, "
+    "kernel_preference=<KernelPreference.AUTO: 'auto'>), "
+    "self.block_size=[128, 64], "
+    "self.mm_config=Float8MMConfig(emulate=False, use_fast_accum=True, "
+    "pad_inner_dim=False), self.scale.shape=torch.Size([1, 1]), "
+    "self.kernel_preference=<KernelPreference.AUTO: 'auto'>))"
+)
 
-    Strings captured from the pre-refactor inline assignments; the refactor
-    must keep repr() character-for-char identical. Runs on CPU.
+
+class TestFloat8StaticActivationExtraReprGolden(common_utils.TestCase):
+    """Golden reprs for the two FP8 static patch sites.
+
+    Strings captured from the pre-refactor inline assignments; repr() must
+    stay character-for-char identical. Runs on CPU.
     """
 
     def test_direct_path_extra_repr_golden(self):
@@ -623,19 +640,7 @@ class TestFloat8StaticActivationExtraReprGolden(common_utils.TestCase):
         quantize_(m, config)
 
         assert isinstance(m.weight, PrototypeFloat8Tensor)
-        assert repr(m) == (
-            "Linear(in_features=64, out_features=128, "
-            "weight=PrototypeFloat8Tensor("
-            "self.act_quant_kwargs=QuantizeTensorToFloat8Kwargs("
-            "float8_dtype=torch.float8_e4m3fn, granularity=PerTensor(), "
-            "mm_config=Float8MMConfig(emulate=False, use_fast_accum=True, "
-            "pad_inner_dim=False), hp_value_lb=None, hp_value_ub=None, "
-            "kernel_preference=<KernelPreference.AUTO: 'auto'>), "
-            "self.block_size=[128, 64], "
-            "self.mm_config=Float8MMConfig(emulate=False, use_fast_accum=True, "
-            "pad_inner_dim=False), self.scale.shape=torch.Size([1, 1]), "
-            "self.kernel_preference=<KernelPreference.AUTO: 'auto'>))"
-        )
+        assert repr(m) == _FP8_STATIC_GOLDEN_REPR
         assert compute_error(y_ref, m(x)) > 15.0
 
     def test_convert_path_extra_repr_golden(self):
@@ -663,19 +668,7 @@ class TestFloat8StaticActivationExtraReprGolden(common_utils.TestCase):
         )
 
         assert isinstance(model[0].weight, PrototypeFloat8Tensor)
-        assert repr(model[0]) == (
-            "Linear(in_features=64, out_features=128, "
-            "weight=PrototypeFloat8Tensor("
-            "self.act_quant_kwargs=QuantizeTensorToFloat8Kwargs("
-            "float8_dtype=torch.float8_e4m3fn, granularity=PerTensor(), "
-            "mm_config=Float8MMConfig(emulate=False, use_fast_accum=True, "
-            "pad_inner_dim=False), hp_value_lb=None, hp_value_ub=None, "
-            "kernel_preference=<KernelPreference.AUTO: 'auto'>), "
-            "self.block_size=[128, 64], "
-            "self.mm_config=Float8MMConfig(emulate=False, use_fast_accum=True, "
-            "pad_inner_dim=False), self.scale.shape=torch.Size([1, 1]), "
-            "self.kernel_preference=<KernelPreference.AUTO: 'auto'>))"
-        )
+        assert repr(model[0]) == _FP8_STATIC_GOLDEN_REPR
         assert compute_error(y_ref, model(x)) > 15.0
 
 
