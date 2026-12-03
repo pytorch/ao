@@ -183,6 +183,36 @@ def cal_conv_generated_kernel_number(mod, input, dtype, dim=4, device="cpu"):
     return input_kernel + output_kernel
 
 
+@contextlib.contextmanager
+def _disable_pytorch_core_quantization_patterns():
+    """Temporarily hide PyTorch core's quantization freezing patterns.
+
+    Ensures the wrapped test exercises torchao's own freezing patterns
+    without interference from duplicate core patterns registered under
+    `torch._inductor.fx_passes.quantization`, and restores them on exit.
+    """
+    from torch._inductor.fx_passes import freezing_patterns
+
+    freezing_patterns.lazy_init()
+    saved = []
+    try:
+        for pass_dict in freezing_patterns.pass_patterns:
+            for key, entries in list(pass_dict.patterns.items()):
+                filtered = [
+                    e
+                    for e in entries
+                    if getattr(getattr(e, "handler", None), "__module__", None)
+                    != "torch._inductor.fx_passes.quantization"
+                ]
+                if len(filtered) != len(entries):
+                    saved.append((pass_dict.patterns, key, entries))
+                    pass_dict.patterns[key] = filtered
+        yield
+    finally:
+        for patterns, key, entries in saved:
+            patterns[key] = entries
+
+
 @config.patch({"freezing": True})
 class TestPatternMatcherBase(TestCase):
     def _check_unary_is_decomposed(self, unary_fn):
@@ -2893,23 +2923,24 @@ class TestPatternMatcher(TestPatternMatcherBase):
             )
 
         mod = _generate_ref_quantized_model(M().eval(), (x,), quantizer=quantizer)
-        self._test_common(
-            mod,
-            (x,),
-            matcher_check_fn,
-            atol=1e-2,
-            rtol=1e-2,
-            check_output_dtype=True,
-            include_ops=[
-                "torch.ops.onednn.linear_relu_dynamic_fp16.default"
-                if relu_fused
-                else "torch.ops.onednn.linear_dynamic_fp16.default"
-            ],
-            exclude_ops=[
-                "torch.ops.aten.addmm.default",
-                "torch.ops.aten.mm.default",
-            ],
-        )
+        with _disable_pytorch_core_quantization_patterns():
+            self._test_common(
+                mod,
+                (x,),
+                matcher_check_fn,
+                atol=1e-2,
+                rtol=1e-2,
+                check_output_dtype=True,
+                include_ops=[
+                    "torch.ops.onednn.linear_relu_dynamic_fp16.default"
+                    if relu_fused
+                    else "torch.ops.onednn.linear_dynamic_fp16.default"
+                ],
+                exclude_ops=[
+                    "torch.ops.aten.addmm.default",
+                    "torch.ops.aten.mm.default",
+                ],
+            )
 
     @skipIfNoDynamoSupport
     @skipIfNoONEDNN
@@ -2958,19 +2989,20 @@ class TestPatternMatcher(TestPatternMatcherBase):
             )
 
         mod = _generate_ref_quantized_model(M().eval(), (x,), quantizer=quantizer)
-        self._test_common(
-            mod,
-            (x,),
-            matcher_check_fn,
-            atol=1e-2,
-            rtol=1e-2,
-            check_output_dtype=True,
-            include_ops=[
-                "torch.ops.onednn.linear_relu_dynamic_fp16.default"
-                if relu_fused
-                else "torch.ops.onednn.linear_dynamic_fp16.default"
-            ],
-        )
+        with _disable_pytorch_core_quantization_patterns():
+            self._test_common(
+                mod,
+                (x,),
+                matcher_check_fn,
+                atol=1e-2,
+                rtol=1e-2,
+                check_output_dtype=True,
+                include_ops=[
+                    "torch.ops.onednn.linear_relu_dynamic_fp16.default"
+                    if relu_fused
+                    else "torch.ops.onednn.linear_dynamic_fp16.default"
+                ],
+            )
 
     @skipIfNoDynamoSupport
     @skipIfNoONEDNN
@@ -3006,19 +3038,20 @@ class TestPatternMatcher(TestPatternMatcherBase):
             )
 
         mod = _generate_ref_quantized_model(M().eval(), (x,), quantizer=quantizer)
-        self._test_common(
-            mod,
-            (x,),
-            matcher_check_fn,
-            atol=1e-2,
-            rtol=1e-2,
-            check_output_dtype=True,
-            include_ops=["torch.ops.onednn.linear_dynamic_fp16.default"],
-            exclude_ops=[
-                "torch.ops.onednn.linear_relu_dynamic_fp16.default",
-                "torch.ops.aten.mm.default",
-            ],
-        )
+        with _disable_pytorch_core_quantization_patterns():
+            self._test_common(
+                mod,
+                (x,),
+                matcher_check_fn,
+                atol=1e-2,
+                rtol=1e-2,
+                check_output_dtype=True,
+                include_ops=["torch.ops.onednn.linear_dynamic_fp16.default"],
+                exclude_ops=[
+                    "torch.ops.onednn.linear_relu_dynamic_fp16.default",
+                    "torch.ops.aten.mm.default",
+                ],
+            )
 
     @skipIfNoDynamoSupport
     @skipIfNoONEDNN
