@@ -3508,8 +3508,9 @@ def _decompose_bf16_dequant_out_dtype(graph: torch.fx.Graph) -> None:
         # dtype is the last positional argument of all three ops.
         if node.args[-1] not in (torch.int8, torch.uint8):
             continue
+        kwargs = {k: v for k, v in node.kwargs.items() if k != "out_dtype"}
         with graph.inserting_before(node):
-            dequant = graph.call_function(node.target, node.args)
+            dequant = graph.call_function(node.target, node.args, kwargs)
             to_bf16 = graph.call_function(
                 prims.convert_element_type.default, (dequant, torch.bfloat16)
             )
