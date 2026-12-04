@@ -12,6 +12,7 @@
 import copy
 import unittest
 import warnings
+from unittest.mock import patch
 
 import torch
 from torch import Tensor
@@ -42,6 +43,7 @@ from torch.testing._internal.common_utils import (
 
 import torchao
 from torchao.quantization.pt2e import FROM_NODE_KEY, ObserverOrFakeQuantize, observer
+from torchao.quantization.pt2e import utils as pt2e_utils
 from torchao.quantization.pt2e.observer import ObserverBase
 from torchao.quantization.pt2e.quantize_pt2e import (
     convert_pt2e,
@@ -362,6 +364,382 @@ class TestQuantizePT2E(PT2EQuantizationTestCase):
                 for node in prepared_model.graph.nodes
             )
         )
+
+    @staticmethod
+    def _random_batch_norm(bn_cls, channels, affine=True):
+        bn = bn_cls(channels, affine=affine)
+        bn.running_mean = torch.rand(channels) - 0.5
+        bn.running_var = torch.rand(channels) + 0.5
+        if affine:
+            bn.weight = torch.nn.Parameter(torch.randn(channels))
+            bn.bias = torch.nn.Parameter(torch.randn(channels))
+        return bn
+
+    def test_bn_conv_fusion(self):
+        """prepare_pt2e folds a batch norm into the unpadded conv it feeds, such
+        as an input normalization before a model's first conv."""
+        torch.manual_seed(0)
+        batch_norm = self._random_batch_norm
+        batch_norm_targets = {
+            torch.ops.aten._native_batch_norm_legit_no_training.default,
+            torch.ops.aten.batch_norm.default,
+        }
+        cases = [
+            (
+                "conv1d",
+                torch.nn.Sequential(
+                    batch_norm(torch.nn.BatchNorm1d, 3), torch.nn.Conv1d(3, 4, 3)
+                ),
+                (2, 3, 16),
+                False,
+            ),
+            (
+                "conv2d_stride_2",
+                torch.nn.Sequential(
+                    batch_norm(torch.nn.BatchNorm2d, 3),
+                    torch.nn.Conv2d(3, 4, 3, stride=2),
+                ),
+                (2, 3, 8, 8),
+                False,
+            ),
+            (
+                "conv2d_without_bias_after_non_affine_bn",
+                torch.nn.Sequential(
+                    batch_norm(torch.nn.BatchNorm2d, 3, affine=False),
+                    torch.nn.Conv2d(3, 4, 3, bias=False),
+                ),
+                (2, 3, 8, 8),
+                False,
+            ),
+            (
+                "conv3d",
+                torch.nn.Sequential(
+                    batch_norm(torch.nn.BatchNorm3d, 3), torch.nn.Conv3d(3, 4, 3)
+                ),
+                (1, 3, 6, 6, 6),
+                False,
+            ),
+            (
+                "decomposed_convolution",
+                torch.nn.Sequential(
+                    batch_norm(torch.nn.BatchNorm2d, 3), torch.nn.Conv2d(3, 4, 3)
+                ),
+                (2, 3, 8, 8),
+                True,
+            ),
+            (
+                "batch_norms_on_both_sides",
+                torch.nn.Sequential(
+                    batch_norm(torch.nn.BatchNorm2d, 3),
+                    torch.nn.Conv2d(3, 4, 3),
+                    batch_norm(torch.nn.BatchNorm2d, 4),
+                ),
+                (2, 3, 8, 8),
+                False,
+            ),
+        ]
+        for name, m, shape, decompose in cases:
+            with self.subTest(name):
+                m.eval()
+                example_inputs = (torch.randn(shape),)
+                ref_outputs = m(*example_inputs)
+                exported = torch.export.export(m, example_inputs, strict=True)
+                if decompose:
+                    exported = exported.run_decompositions()
+                prepared_model = prepare_pt2e(
+                    exported.module(), XNNPACKQuantizer(), fuse_bn_conv=True
+                )
+
+                torch.testing.assert_close(
+                    prepared_model(*example_inputs), ref_outputs, atol=1e-5, rtol=1e-5
+                )
+                self.assertFalse(
+                    any(
+                        node.target in batch_norm_targets
+                        for node in prepared_model.graph.nodes
+                    ),
+                    str(prepared_model.graph),
+                )
+
+    @parametrize("bias", [True, False])
+    def test_bn_conv_fusion_prioritizes_conv_bn(self, bias):
+        m = torch.nn.Sequential(
+            self._random_batch_norm(torch.nn.BatchNorm2d, 3),
+            torch.nn.Conv2d(3, 4, 3, bias=bias),
+            self._random_batch_norm(torch.nn.BatchNorm2d, 4),
+            torch.nn.Conv2d(4, 5, 3, bias=bias),
+            self._random_batch_norm(torch.nn.BatchNorm2d, 5),
+        ).eval()
+        inputs = (torch.randn(2, 3, 10, 10),)
+        expected = m(*inputs)
+        exported = torch.export.export(m, inputs, strict=True).module()
+        order = []
+        output_fold = pt2e_utils.fold_bn_weights_into_conv_node
+        input_fold = pt2e_utils._fold_bn_weights_into_consumer_conv_node
+
+        def record_output_fold(*args, **kwargs):
+            order.append("conv_bn")
+            return output_fold(*args, **kwargs)
+
+        def record_input_fold(*args, **kwargs):
+            order.append("bn_conv")
+            return input_fold(*args, **kwargs)
+
+        with (
+            patch.object(
+                pt2e_utils, "fold_bn_weights_into_conv_node", record_output_fold
+            ),
+            patch.object(
+                pt2e_utils,
+                "_fold_bn_weights_into_consumer_conv_node",
+                record_input_fold,
+            ),
+        ):
+            prepared = prepare_pt2e(exported, XNNPACKQuantizer(), fuse_bn_conv=True)
+        self.assertEqual(order, ["conv_bn", "conv_bn", "bn_conv"])
+        torch.testing.assert_close(prepared(*inputs), expected, atol=1e-5, rtol=1e-5)
+        for node in prepared.graph.nodes:
+            self.assertNotIn(
+                node.target,
+                {
+                    torch.ops.aten.batch_norm.default,
+                    torch.ops.aten._native_batch_norm_legit_no_training.default,
+                },
+            )
+
+    @parametrize(
+        "bn_first,decompose,bias,positional_names",
+        [
+            (True, False, True, ("input", "weight")),
+            (True, False, True, ("input",)),
+            (True, False, False, ()),
+            (True, True, True, ()),
+            (False, False, False, ()),
+            (False, True, True, ("input",)),
+        ],
+    )
+    def test_bn_conv_fusion_kwargs(self, bn_first, decompose, bias, positional_names):
+        torch.manual_seed(0)
+        bn = self._random_batch_norm(torch.nn.BatchNorm2d, 3 if bn_first else 4)
+        conv = torch.nn.Conv2d(3, 4, 3, stride=2, bias=bias)
+        m = torch.nn.Sequential(bn, conv) if bn_first else torch.nn.Sequential(conv, bn)
+        m.eval()
+        example_inputs = (torch.randn(2, 3, 8, 8),)
+        ref_outputs = m(*example_inputs)
+        exported = torch.export.export(m, example_inputs, strict=True)
+        if decompose:
+            exported = exported.run_decompositions()
+        graph_model = exported.module()
+        conv_node = next(
+            node
+            for node in graph_model.graph.nodes
+            if node.target
+            in {torch.ops.aten.conv2d.default, torch.ops.aten.convolution.default}
+        )
+        schema = conv_node.target._schema.arguments
+        arg_names = (arg.name for arg in schema)
+        original_args = dict(zip(arg_names, conv_node.args))
+        original_args.update(conv_node.kwargs)
+        conv_node.args = tuple(original_args[name] for name in positional_names)
+        conv_node.kwargs = {
+            name: value
+            for name, value in original_args.items()
+            if name not in positional_names
+        }
+        graph_model.recompile()
+        torch.testing.assert_close(graph_model(*example_inputs), ref_outputs)
+        quantizer = XNNPACKQuantizer().set_global(get_symmetric_quantization_config())
+        prepared_model = prepare_pt2e(graph_model, quantizer, fuse_bn_conv=True)
+        torch.testing.assert_close(
+            prepared_model(*example_inputs), ref_outputs, atol=1e-5, rtol=1e-5
+        )
+        self.assertFalse(conv_node.kwargs)
+        self.assertEqual(len(conv_node.args), len(schema))
+        for node in prepared_model.graph.nodes:
+            self.assertNotIn(
+                node.target,
+                {
+                    torch.ops.aten._native_batch_norm_legit_no_training.default,
+                    torch.ops.aten.batch_norm.default,
+                },
+            )
+
+    @parametrize("dtype", [torch.float16, torch.bfloat16])
+    @parametrize("bias", [True, False])
+    def test_bn_conv_fusion_preserves_dtype(self, dtype, bias):
+        torch.manual_seed(0)
+        m = torch.nn.Sequential(
+            self._random_batch_norm(torch.nn.BatchNorm2d, 3),
+            torch.nn.Conv2d(3, 4, 3, bias=bias, dtype=dtype),
+        ).eval()
+        example_inputs = (torch.randn(2, 3, 8, 8, dtype=dtype),)
+        with torch.no_grad(), torch.autocast("cpu", enabled=False):
+            ref_outputs = m(*example_inputs)
+            exported = torch.export.export(m, example_inputs, strict=True)
+            prepared_model = prepare_pt2e(
+                exported.module(), XNNPACKQuantizer(), fuse_bn_conv=True
+            )
+            conv_node = next(
+                node
+                for node in prepared_model.graph.nodes
+                if node.target == torch.ops.aten.conv2d.default
+            )
+            self.assertEqual(
+                prepared_model.get_parameter(conv_node.args[1].target).dtype, dtype
+            )
+            self.assertEqual(
+                prepared_model.get_parameter(conv_node.args[2].target).dtype, dtype
+            )
+            tolerance = 2e-2 if dtype == torch.bfloat16 else 2e-3
+            torch.testing.assert_close(
+                prepared_model(*example_inputs),
+                ref_outputs,
+                atol=tolerance,
+                rtol=tolerance,
+            )
+        self.assertFalse(
+            any(
+                node.target
+                in {
+                    torch.ops.aten._native_batch_norm_legit_no_training.default,
+                    torch.ops.aten.batch_norm.default,
+                }
+                for node in prepared_model.graph.nodes
+            )
+        )
+
+    @parametrize("fuse", [False, True])
+    def test_bn_conv_fusion_opt_in(self, fuse):
+        m = torch.nn.Sequential(
+            self._random_batch_norm(torch.nn.BatchNorm2d, 3),
+            torch.nn.Conv2d(3, 4, 3),
+        ).eval()
+        example_inputs = (torch.randn(2, 3, 8, 8),)
+        expected = m(*example_inputs)
+        exported = torch.export.export(m, example_inputs, strict=True).module()
+        quantizer = XNNPACKQuantizer().set_global(get_symmetric_quantization_config())
+        if fuse:
+            prepared = prepare_pt2e(exported, quantizer, fuse_bn_conv=True)
+        else:
+            prepared = prepare_pt2e(exported, quantizer)
+        bn_present = any(
+            node.target
+            in {
+                torch.ops.aten.batch_norm.default,
+                torch.ops.aten._native_batch_norm_legit_no_training.default,
+            }
+            for node in prepared.graph.nodes
+        )
+        self.assertEqual(bn_present, not fuse)
+        torch.testing.assert_close(prepared(*example_inputs), expected)
+        converted = convert_pt2e(prepared)
+        self.assertTrue(
+            any(
+                node.target
+                == torch.ops.quantized_decomposed.dequantize_per_tensor.default
+                for node in converted.graph.nodes
+            )
+        )
+
+    def test_bn_conv_fusion_is_skipped(self):
+        """A batch norm feeding a padded, grouped or transposed conv, anything
+        besides the conv, a conv whose weight something else reads, or with
+        running stats computed in the graph is left unfolded."""
+
+        class BatchNormWithTwoConsumers(torch.nn.Module):
+            def __init__(self, bn: torch.nn.Module) -> None:
+                super().__init__()
+                self.bn = bn
+                self.conv = torch.nn.Conv2d(3, 4, 3)
+
+            def forward(self, x):
+                y = self.bn(x)
+                return self.conv(y).sum() + y.sum()
+
+        class ConvWithSharedWeight(torch.nn.Module):
+            def __init__(self, bn: torch.nn.Module) -> None:
+                super().__init__()
+                self.bn = bn
+                self.conv = torch.nn.Conv2d(3, 4, 3)
+
+            def forward(self, x):
+                return self.conv(self.bn(x)) + self.conv(x)
+
+        class ComputedRunningStats(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("running_mean", torch.rand(3) - 0.5)
+                self.register_buffer("running_var", torch.rand(3) + 0.5)
+                self.conv = torch.nn.Conv2d(3, 4, 3)
+
+            def forward(self, x):
+                y = torch.nn.functional.batch_norm(
+                    x, self.running_mean * 2, self.running_var * 2, training=False
+                )
+                return self.conv(y)
+
+        torch.manual_seed(0)
+        batch_norm = self._random_batch_norm
+        batch_norm_targets = {
+            torch.ops.aten._native_batch_norm_legit_no_training.default,
+            torch.ops.aten.batch_norm.default,
+        }
+        cases = [
+            (
+                "padded",
+                torch.nn.Sequential(
+                    batch_norm(torch.nn.BatchNorm2d, 3),
+                    torch.nn.Conv2d(3, 4, 3, padding=1),
+                ),
+                (2, 3, 8, 8),
+            ),
+            (
+                "grouped",
+                torch.nn.Sequential(
+                    batch_norm(torch.nn.BatchNorm2d, 4),
+                    torch.nn.Conv2d(4, 4, 3, groups=2),
+                ),
+                (2, 4, 8, 8),
+            ),
+            (
+                "transposed",
+                torch.nn.Sequential(
+                    batch_norm(torch.nn.BatchNorm2d, 3),
+                    torch.nn.ConvTranspose2d(3, 4, 3),
+                ),
+                (2, 3, 8, 8),
+            ),
+            (
+                "two_consumers",
+                BatchNormWithTwoConsumers(batch_norm(torch.nn.BatchNorm2d, 3)),
+                (2, 3, 8, 8),
+            ),
+            (
+                "shared_conv_weight",
+                ConvWithSharedWeight(batch_norm(torch.nn.BatchNorm2d, 3)),
+                (2, 3, 8, 8),
+            ),
+            ("computed_running_stats", ComputedRunningStats(), (2, 3, 8, 8)),
+        ]
+        for name, m, shape in cases:
+            with self.subTest(name):
+                m.eval()
+                example_inputs = (torch.randn(shape),)
+                ref_outputs = m(*example_inputs)
+                traced_model = torch.export.export(
+                    m, example_inputs, strict=True
+                ).module()
+                prepared_model = prepare_pt2e(
+                    traced_model, XNNPACKQuantizer(), fuse_bn_conv=True
+                )
+
+                torch.testing.assert_close(prepared_model(*example_inputs), ref_outputs)
+                self.assertTrue(
+                    any(
+                        node.target in batch_norm_targets
+                        for node in prepared_model.graph.nodes
+                    )
+                )
 
     def test_linear_bn_fusion(self):
         N = 8
