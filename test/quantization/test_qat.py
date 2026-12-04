@@ -314,6 +314,41 @@ class TestQAT(TestCase):
         )
         torch.testing.assert_close(out, out_ptq, atol=0, rtol=0)
 
+    @parametrize("quant_dtype", [torch.int4, torch.int8])
+    @parametrize("granularity", [PerAxis(0), PerGroup(2)])
+    def test_fake_quantize_grouped_asymmetric_int_zero_point(
+        self, quant_dtype: torch.dtype, granularity: Granularity
+    ):
+        weight = torch.tensor(
+            [[-6.0, -1.0, 0.5, 2.0], [-1.0, 3.0, 4.0, 7.0]],
+            requires_grad=True,
+        )
+        group_size = (
+            granularity.group_size
+            if isinstance(granularity, PerGroup)
+            else weight.shape[-1]
+        )
+        reference_weight = weight.detach().clone().requires_grad_()
+        reference = IntxFakeQuantizer(
+            IntxFakeQuantizeConfig(quant_dtype, PerToken(), MappingType.ASYMMETRIC)
+        )
+        grouped = IntxFakeQuantizer(
+            IntxFakeQuantizeConfig(quant_dtype, granularity, MappingType.ASYMMETRIC)
+        )
+
+        expected = reference(reference_weight.reshape(-1, group_size)).view_as(weight)
+        actual = grouped(weight)
+        qparam_shape = (weight.shape[0], weight.shape[1] // group_size)
+
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        torch.testing.assert_close(grouped.scale, reference.scale.reshape(qparam_shape))
+        torch.testing.assert_close(
+            grouped.zero_point, reference.zero_point.reshape(qparam_shape)
+        )
+        actual.sum().backward()
+        expected.sum().backward()
+        torch.testing.assert_close(weight.grad, reference_weight.grad, atol=0, rtol=0)
+
     @parametrize("quant_dtype", [torch.int8, torch.int16])
     @parametrize("is_dynamic", [True, False])
     def test_fake_quantize_per_tensor(self, quant_dtype: torch.dtype, is_dynamic: bool):
