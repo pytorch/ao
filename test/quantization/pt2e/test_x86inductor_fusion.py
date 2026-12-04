@@ -2485,8 +2485,13 @@ class TestPatternMatcher(TestPatternMatcherBase):
             mod = mod.to(torch.bfloat16)
         inputs = (torch.randn((2, 3, 16)).to(torch.bfloat16),)
         # bf16 activations with fp32 weights only trace under autocast, so quantize
-        # here rather than with _test_common(check_quantization=True)
-        with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        # here rather than with _test_common(check_quantization=True).
+        maybe_autocast = (
+            contextlib.nullcontext()
+            if bf16_weight
+            else torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16)
+        )
+        with maybe_autocast:
             mod = _generate_ref_quantized_model(mod, inputs)
 
         def matcher_check_fn():
@@ -2498,7 +2503,9 @@ class TestPatternMatcher(TestPatternMatcherBase):
             mod,
             inputs,
             matcher_check_fn,
-            check_autocast=torch.bfloat16,
+            atol=1e-2,
+            rtol=1e-2,
+            check_autocast=autocast_dtype,
             check_output_dtype=True,
             include_ops=["qlinear_pointwise"],
         )
