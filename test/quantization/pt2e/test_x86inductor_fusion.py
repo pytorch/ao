@@ -2505,7 +2505,7 @@ class TestPatternMatcher(TestPatternMatcherBase):
             matcher_check_fn,
             atol=1e-2,
             rtol=1e-2,
-            check_autocast=autocast_dtype,
+            check_autocast=torch.float32 if bf16_weight else torch.bfloat16,
             check_output_dtype=True,
             include_ops=["qlinear_pointwise"],
         )
