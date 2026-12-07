@@ -35,15 +35,15 @@ def triton_fp8_blockwise_weight_quant_grouped_forward_rhs_kernel(
     EPS: tl.constexpr,
     FP8_MAX: tl.constexpr,
 ):
-    pid_en_block = tl.program_id(axis=0)
-    pid_k_block = tl.program_id(axis=1)
+    pid_en_block = tl.program_id(axis=0).to(tl.int64)
+    pid_k_block = tl.program_id(axis=1).to(tl.int64)
 
     n_blocks = N // BLOCK_SIZE
     expert_idx = pid_en_block // n_blocks
     pid_n_block = pid_en_block - expert_idx * n_blocks
 
-    offs_n = pid_n_block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    offs_k = pid_k_block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offs_n = pid_n_block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
+    offs_k = pid_k_block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
 
     # Read logical (E, K, N) input as an (N, K) tile for one expert. Explicit
     # strides preserve per-expert column-major inputs with a non-packed E axis.
@@ -82,16 +82,16 @@ def triton_fp8_blockwise_weight_quant_grouped_dgrad_rhs_kernel(
     EPS: tl.constexpr,
     FP8_MAX: tl.constexpr,
 ):
-    pid_en_block = tl.program_id(axis=0)
-    pid_k_block = tl.program_id(axis=1)
+    pid_en_block = tl.program_id(axis=0).to(tl.int64)
+    pid_k_block = tl.program_id(axis=1).to(tl.int64)
 
     n_blocks = N // BLOCK_SIZE
     k_blocks = K // BLOCK_SIZE
     expert_idx = pid_en_block // n_blocks
     pid_n_block = pid_en_block - expert_idx * n_blocks
 
-    offs_n = pid_n_block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    offs_k = pid_k_block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offs_n = pid_n_block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
+    offs_k = pid_k_block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
     # Read the same logical (E, K, N) input tile, then store it transposed into
     # the row-major dgrad RHS contract (E, K, N).
     x_offsets = (
