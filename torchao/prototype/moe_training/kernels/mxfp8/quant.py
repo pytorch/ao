@@ -509,6 +509,7 @@ if has_triton_package():
         )
         rows, cols = scales_tensor.shape
         num_groups = input_offsets.shape[0]
+        NUM_GROUPS_PADDED = triton.next_power_of_2(num_groups)
 
         # Final offset is the total number of rows in the tensor.
         # Padding needing per group is variable/data dependent, so we just pad each group by
@@ -547,6 +548,7 @@ if has_triton_package():
             output_stride_per_block,
             output_stride_per_row_of_blocks,
             num_groups=num_groups,
+            NUM_GROUPS_PADDED=NUM_GROUPS_PADDED,
             BLOCK_ROWS=BLOCK_ROWS,
             BLOCK_COLS=BLOCK_COLS,
         )
@@ -565,6 +567,7 @@ if has_triton_package():
         output_stride_per_block,
         output_stride_per_row_of_blocks,
         num_groups: tl.constexpr,
+        NUM_GROUPS_PADDED: tl.constexpr,
         BLOCK_ROWS: tl.constexpr,
         BLOCK_COLS: tl.constexpr,
     ):
@@ -581,7 +584,7 @@ if has_triton_package():
         # Calculate this group's start row after blocked format padding, by doing a prefix sum
         # of each previous group's padded size.
         output_group_start_row = _start_index_after_padding(
-            group_pid, orig_offsets, num_groups, 128
+            group_pid, orig_offsets, num_groups, NUM_GROUPS_PADDED, 128
         )
 
         # Calculate destination indices for each row and col in block swizzled layout.
@@ -779,6 +782,7 @@ if has_triton_package():
         rows, cols = scales_tensor.shape
         # Calculate blocks needed
         num_groups = input_offsets.shape[0]
+        NUM_GROUPS_PADDED = triton.next_power_of_2(num_groups)
         num_row_blocks = ceil_div(rows, 128)
         padded_rows = num_row_blocks * 128
 
@@ -809,6 +813,7 @@ if has_triton_package():
             output.view(torch.uint8),
             output_stride_per_block,
             num_groups=num_groups,
+            NUM_GROUPS_PADDED=NUM_GROUPS_PADDED,
             BLOCK_ROWS=BLOCK_ROWS,
             BLOCK_COLS=BLOCK_COLS,
             DEBUG=False,
@@ -827,6 +832,7 @@ if has_triton_package():
         output_scales_ptr,
         output_stride_per_block,
         num_groups: tl.constexpr,
+        NUM_GROUPS_PADDED: tl.constexpr,
         BLOCK_ROWS: tl.constexpr,
         BLOCK_COLS: tl.constexpr,
         DEBUG: tl.constexpr = False,
@@ -843,7 +849,7 @@ if has_triton_package():
         # Calculate this group's start row after blocked format padding, by doing a prefix sum
         # of each previous group's padded size.
         output_group_start_col = _start_index_after_padding(
-            group_pid, orig_offsets, num_groups, 4
+            group_pid, orig_offsets, num_groups, NUM_GROUPS_PADDED, 4
         )
 
         row_offs = tl.arange(0, BLOCK_ROWS)[:, None]
@@ -922,22 +928,25 @@ if has_triton_package():
         group_pid,
         orig_offsets,
         num_groups: tl.constexpr,
+        NUM_GROUPS_PADDED: tl.constexpr,
         padding_size: tl.constexpr,
     ):
         """Prefix sum to compute the start index of a given group."""
-        offsets = tl.load(orig_offsets + tl.arange(0, num_groups))
+        group_indices = tl.arange(0, NUM_GROUPS_PADDED)
+        in_bounds = group_indices < num_groups
+        offsets = tl.load(orig_offsets + group_indices, mask=in_bounds, other=0)
         prev_offsets = tl.load(
-            orig_offsets + tl.arange(0, num_groups) - 1,
-            mask=tl.arange(0, num_groups) > 0,
+            orig_offsets + group_indices - 1,
+            mask=(group_indices > 0) & in_bounds,
             other=0,
         )
         group_sizes = tl.where(
-            tl.arange(0, num_groups) > 0,
-            offsets - prev_offsets,
-            offsets,
+            in_bounds,
+            tl.where(group_indices > 0, offsets - prev_offsets, offsets),
+            0,
         )
         padded_sizes = tl.cdiv(group_sizes, padding_size) * padding_size
-        prefix_mask = tl.arange(0, num_groups) < group_pid
+        prefix_mask = (group_indices < group_pid) & in_bounds
         group_start_idx = tl.sum(tl.where(prefix_mask, padded_sizes, 0))
         return group_start_idx
 
