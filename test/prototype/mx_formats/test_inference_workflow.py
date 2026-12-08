@@ -528,3 +528,55 @@ def test_bmm_nvfp4():
     y = model(x)
     y_sqnr = compute_error(y_ref, y)
     assert y_sqnr > 15.0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("bias", [True, False])
+@pytest.mark.parametrize("use_dynamic_per_tensor_scale", [True, False])
+@pytest.mark.parametrize("shapes", [(17, 50, 20), (32, 80, 24), (5, 33, 18)])
+@torch.no_grad()
+def test_nvfp4_weight_only_non_divisible_shapes(
+    bias: bool,
+    use_dynamic_per_tensor_scale: bool,
+    shapes: tuple,
+):
+    batch_size, in_features, out_features = shapes
+    m = nn.Linear(
+        in_features, out_features, bias=bias, dtype=torch.bfloat16, device="cuda"
+    )
+    m_nvfp4 = copy.deepcopy(m)
+    quantize_(
+        m_nvfp4,
+        config=NVFP4WeightOnlyConfig(
+            use_dynamic_per_tensor_scale=use_dynamic_per_tensor_scale
+        ),
+    )
+    assert m_nvfp4.weight.shape == (out_features, in_features)
+
+    x = torch.randn(batch_size, in_features, device="cuda", dtype=torch.bfloat16)
+    y_ref = m(x)
+    y_nvfp4 = m_nvfp4(x)
+    assert y_nvfp4.shape == (batch_size, out_features)
+    assert compute_error(y_ref, y_nvfp4) >= 16.0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("shapes", [(20, 50), (24, 80), (18, 33)])
+@torch.no_grad()
+def test_nvfp4_dynamic_quantize_non_divisible_tp_shapes(shapes: tuple):
+    from unittest.mock import patch
+
+    out_features, in_features = shapes
+    m = nn.Linear(in_features, out_features, dtype=torch.bfloat16, device="cuda")
+    with patch(
+        "torchao.prototype.mx_formats.inference_workflow.is_sm_at_least_100",
+        return_value=True,
+    ):
+        quantize_(
+            m,
+            config=NVFP4DynamicActivationNVFP4WeightConfig(use_triton_kernel=False),
+        )
+    assert isinstance(m.weight, NVFP4Tensor)
+    assert m.weight.shape == (out_features, in_features)
+    assert m.weight.qdata.shape[0] % 16 == 0
+    assert (m.weight.qdata.shape[1] * 2) % 32 == 0
