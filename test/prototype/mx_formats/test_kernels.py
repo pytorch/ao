@@ -36,7 +36,9 @@ from torchao.prototype.mx_formats.kernels import (
     get_bits,
     mxfp8_quantize_cuda,
     pack_uint4,
+    triton_mxfp4_dequant_dim0,
     triton_mxfp8_dequant_dim0,
+    triton_to_mxfp4_dim0,
     triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale,
     triton_to_mxfp8_dim0,
     triton_to_mxfp8_dim1,
@@ -581,6 +583,137 @@ def test_triton_mxfp8_dequant_dim0(M, K, orig_dtype):
     )
     hp_t = triton_mxfp8_dequant_dim0(x_data, x_scales, orig_dtype, block_size)
     torch.testing.assert_close(hp_t, hp_ref, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.skipif(not has_triton(), reason="unsupported without triton")
+@pytest.mark.parametrize("M,K", ((128, 256), (129, 160)))
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float32))
+@pytest.mark.parametrize(
+    "scaling_mode", (ScaleCalculationMode.FLOOR, ScaleCalculationMode.RCEIL)
+)
+def test_triton_mxfp4_dim0_randn(M, K, dtype, scaling_mode):
+    x = torch.randn(M, K, dtype=dtype, device="cuda") * 10.0
+    x_s_ref, x_mx_ref = to_mx(
+        x, torch.float4_e2m1fn_x2, block_size=32, scaling_mode=scaling_mode
+    )
+    x_mx_t, x_s_t = triton_to_mxfp4_dim0(
+        x,
+        inner_block_size=32,
+        scaling_mode=scaling_mode.value.lower(),
+    )
+    torch.testing.assert_close(x_mx_t, x_mx_ref, rtol=0, atol=0)
+    torch.testing.assert_close(
+        x_s_t.view(torch.uint8), x_s_ref.view(torch.uint8), rtol=0, atol=0
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.skipif(not has_triton(), reason="unsupported without triton")
+@pytest.mark.parametrize(
+    "scaling_mode", (ScaleCalculationMode.FLOOR, ScaleCalculationMode.RCEIL)
+)
+def test_triton_mxfp4_dim0_zeros(scaling_mode):
+    x = torch.zeros(128, 256, dtype=torch.bfloat16, device="cuda")
+    x_s_ref, x_mx_ref = to_mx(
+        x, torch.float4_e2m1fn_x2, block_size=32, scaling_mode=scaling_mode
+    )
+    x_mx_t, x_s_t = triton_to_mxfp4_dim0(
+        x,
+        inner_block_size=32,
+        scaling_mode=scaling_mode.value.lower(),
+    )
+    torch.testing.assert_close(x_mx_t, x_mx_ref, rtol=0, atol=0)
+    torch.testing.assert_close(
+        x_s_t.view(torch.uint8), x_s_ref.view(torch.uint8), rtol=0, atol=0
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.skipif(not has_triton(), reason="unsupported without triton")
+@pytest.mark.parametrize(
+    "scaling_mode", (ScaleCalculationMode.FLOOR, ScaleCalculationMode.RCEIL)
+)
+def test_triton_mxfp4_dim0_boundary_and_special_values(scaling_mode):
+    # Row 0: tie-to-even boundaries when max_abs=6.0 (scale=1.0)
+    # Row 1: tiny non-zero values (E8M0 underflow clamp to 2^-127)
+    # Row 2: Inf block (E8M0 NaN sentinel 0xFF)
+    # Row 3: NaN block (E8M0 NaN sentinel 0xFF)
+    x = torch.zeros(4, 32, dtype=torch.float32, device="cuda")
+    ties = torch.tensor(
+        [0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0],
+        dtype=torch.float32,
+        device="cuda",
+    )
+    x[0, : len(ties)] = ties
+    x[0, len(ties) : 2 * len(ties)] = -ties
+    x[1, :] = torch.linspace(-1e-38, 1e-38, 32, dtype=torch.float32, device="cuda")
+    x[2, 0] = float("inf")
+    x[2, 1:] = 1.0
+    x[3, 0] = float("nan")
+    x[3, 1:] = 1.0
+
+    x_s_ref, x_mx_ref = to_mx(
+        x, torch.float4_e2m1fn_x2, block_size=32, scaling_mode=scaling_mode
+    )
+    x_mx_t, x_s_t = triton_to_mxfp4_dim0(
+        x,
+        inner_block_size=32,
+        scaling_mode=scaling_mode.value.lower(),
+    )
+    torch.testing.assert_close(
+        x_s_t.view(torch.uint8), x_s_ref.view(torch.uint8), rtol=0, atol=0
+    )
+    # Rows 0 and 1 (finite): packed FP4 nibbles must match bit-for-bit
+    torch.testing.assert_close(x_mx_t[:2], x_mx_ref[:2], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.skipif(not has_triton(), reason="unsupported without triton")
+@pytest.mark.parametrize("M,K", ((128, 256), (129, 160)))
+@pytest.mark.parametrize("out_dtype", (torch.float32, torch.bfloat16, torch.float16))
+def test_triton_mxfp4_dequant_dim0(M, K, out_dtype):
+    x = torch.randn(M, K, dtype=torch.bfloat16, device="cuda") * 10.0
+    block_size = 32
+    x_scales, x_data = to_mx(
+        x, torch.float4_e2m1fn_x2, block_size, scaling_mode=ScaleCalculationMode.RCEIL
+    )
+    hp_ref = to_dtype(
+        x_data,
+        x_scales,
+        torch.float4_e2m1fn_x2,
+        block_size,
+        out_dtype,
+    )
+    hp_t = triton_mxfp4_dequant_dim0(x_data, x_scales, out_dtype, block_size)
+    torch.testing.assert_close(hp_t, hp_ref, rtol=0, atol=0)
+    hp_t_f4 = triton_mxfp4_dequant_dim0(
+        x_data.view(torch.float4_e2m1fn_x2), x_scales, out_dtype, block_size
+    )
+    torch.testing.assert_close(hp_t_f4, hp_ref, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.skipif(not has_triton(), reason="unsupported without triton")
+def test_triton_mxfp4_torch_compile():
+    x = torch.randn(128, 256, dtype=torch.bfloat16, device="cuda")
+    q_c = torch.compile(triton_to_mxfp4_dim0, fullgraph=True)
+    dq_c = torch.compile(triton_mxfp4_dequant_dim0, fullgraph=True)
+
+    qdata, scales = q_c(x, inner_block_size=32, scaling_mode="rceil")
+    qdata_ref, scales_ref = triton_to_mxfp4_dim0(
+        x, inner_block_size=32, scaling_mode="rceil"
+    )
+    torch.testing.assert_close(qdata, qdata_ref, rtol=0, atol=0)
+    torch.testing.assert_close(
+        scales.view(torch.uint8), scales_ref.view(torch.uint8), rtol=0, atol=0
+    )
+
+    hp = dq_c(qdata, scales, torch.bfloat16, scale_block_size=32)
+    hp_ref = triton_mxfp4_dequant_dim0(
+        qdata, scales, torch.bfloat16, scale_block_size=32
+    )
+    torch.testing.assert_close(hp, hp_ref, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
