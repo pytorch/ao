@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
+from torch._subclasses.fake_tensor import FakeTensor, get_fake_mode
 from torch.fx import GraphModule, Node
 from torch.fx.passes.infra.pass_manager import PassManager
 from torch.fx.passes.shape_prop import _extract_tensor_metadata
@@ -387,7 +387,7 @@ def _fold_quantize_into_mutable_buffers(model: GraphModule) -> None:
         for index, value in enumerate(output_qparams, 1):
             input_dequant.update_arg(index, value)
         copy.update_arg(1, output_quant)
-        metadata_value = current_value.fake_mode.from_tensor(
+        metadata_value = get_fake_mode(current_value).from_tensor(
             quantized_buffer, static_shapes=True
         )
         tensor_meta = _extract_tensor_metadata(metadata_value)

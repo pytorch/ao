@@ -21,6 +21,7 @@ from typing import Any, Callable, Optional, TypeVar, Union, cast
 
 import torch
 import torch.nn.functional as F
+from torch._subclasses.fake_tensor import get_fake_mode
 
 # Makes sure that quantized_decomposed ops are registered
 from torch.ao.quantization.fx._decomposed import quantized_decomposed_lib  # noqa: F401
@@ -768,7 +769,8 @@ def _assign_fused_conv_parameters(
         with m.graph.inserting_before(conv_node):
             get_bias_node = m.graph.get_attr(bias_attr_name)
         if "val" in conv_node.meta:
-            get_bias_node.meta["val"] = conv_node.meta["val"].fake_mode.from_tensor(
+            fake_mode = get_fake_mode(conv_node.meta["val"])
+            get_bias_node.meta["val"] = fake_mode.from_tensor(
                 fused_bias,
                 static_shapes=True,
             )
