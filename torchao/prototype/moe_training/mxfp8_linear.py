@@ -12,15 +12,62 @@ from typing import Any
 
 import torch
 from torch import nn
+from torch.distributed._tensor import DTensor
 
 from torchao.prototype.mx_formats.config import (
     MXFP8Dim0CastKernelChoice,
     MXFP8Dim1CastKernelChoice,
     ScaleCalculationMode,
 )
+from torchao.prototype.mx_formats.fsdp_utils import (
+    MXFP8AllGatherWeightTensor,
+    WeightWithDynamicMXFP8CastTensor,
+)
+from torchao.prototype.mx_formats.kernels import (
+    _mxfp8_cuda_kernels_available_on_device,
+    _triton_kernels_available_on_device,
+)
 from torchao.prototype.mx_formats.mx_tensor import MXTensor
-from torchao.prototype.mx_formats.utils import _to_mxfp8_dim1_kernel_wrapper
+from torchao.prototype.mx_formats.utils import (
+    _to_mxfp8_dim1_kernel_wrapper,
+    hp_data_dims_to_swizzled_scale_dims_mx,
+    to_blocked,
+)
 from torchao.quantization.quantize_.common.kernel_preference import KernelPreference
+from torchao.utils import is_ROCM
+
+
+def _ensure_swizzled_mx(mx: MXTensor, should_swizzle: bool) -> MXTensor:
+    if not should_swizzle or mx.is_swizzled_scales:
+        return mx
+    rows, cols = int(mx.shape[0]), int(mx.shape[1])
+    scale_m, scale_k = hp_data_dims_to_swizzled_scale_dims_mx(rows, cols)
+    swizzled_scale = (
+        to_blocked(
+            mx.scale.view(rows, cols // mx.block_size), use_triton_kernel=mx.is_cuda
+        )
+        .reshape(scale_m, scale_k)
+        .view(torch.float8_e8m0fnu)
+    )
+    return MXTensor(
+        mx.qdata,
+        swizzled_scale,
+        mx.elem_dtype,
+        mx.block_size,
+        mx.orig_dtype,
+        mx.kernel_preference,
+        mx.act_quant_kwargs,
+        True,
+    )
+
+
+def _unwrap_mxfp8_weight_arg(weight: torch.Tensor) -> torch.Tensor:
+    if isinstance(weight, DTensor) and isinstance(
+        weight._local_tensor,
+        (MXFP8AllGatherWeightTensor, WeightWithDynamicMXFP8CastTensor),
+    ):
+        return weight._local_tensor
+    return weight
 
 
 # convenience wrapper
@@ -62,8 +109,28 @@ def _to_mxfp8_then_scaled_mm(
     w_elem_dtype = torch.float8_e4m3fn
     grad_elem_dtype = torch.float8_e4m3fn
     block_size = 32
-    mxfp8_dim0_cast_kernel_choice = MXFP8Dim0CastKernelChoice.TRITON
-    mxfp8_dim1_cast_kernel_choice = MXFP8Dim1CastKernelChoice.CUDA
+    mxfp8_dim0_cast_kernel_choice = (
+        MXFP8Dim0CastKernelChoice.TRITON
+        if (
+            kernel_preference != KernelPreference.EMULATED
+            and input_hp.is_cuda
+            and input_hp.dtype == torch.bfloat16
+            and _triton_kernels_available_on_device()
+        )
+        else MXFP8Dim0CastKernelChoice.TORCH
+    )
+    mxfp8_dim1_cast_kernel_choice = (
+        MXFP8Dim1CastKernelChoice.CUDA
+        if (
+            kernel_preference != KernelPreference.EMULATED
+            and input_hp.is_cuda
+            and _mxfp8_cuda_kernels_available_on_device()
+            and torch._C._dispatch_has_kernel_for_dispatch_key(
+                "torchao::mxfp8_quantize", "CUDA"
+            )
+        )
+        else MXFP8Dim1CastKernelChoice.TORCH
+    )
 
     return mx_mm.apply(
         input_hp,
@@ -119,6 +186,11 @@ class mx_mm(torch.autograd.Function):
         # input @ weight_t = output
         input_orig_shape = input_hp.shape
         input_hp_r = input_hp.reshape(-1, input_orig_shape[-1])
+        use_swizzled = (
+            kernel_preference == KernelPreference.AUTO
+            and input_hp_r.is_cuda
+            and not is_ROCM()
+        )
 
         input_mx_r_dim0 = MXTensor.to_mx(
             input_hp_r,
@@ -126,18 +198,38 @@ class mx_mm(torch.autograd.Function):
             block_size,
             scale_calculation_mode,
             kernel_preference,
+            is_swizzled_scales=use_swizzled,
             mxfp8_dim0_cast_kernel_choice=mxfp8_dim0_cast_kernel_choice,
         )
-        weight_mx_dim0 = MXTensor.to_mx(
-            weight_hp,
-            w_elem_dtype,
-            block_size,
-            scale_calculation_mode,
-            kernel_preference,
-            mxfp8_dim0_cast_kernel_choice=mxfp8_dim0_cast_kernel_choice,
-        )
+        weight_unwrapped = _unwrap_mxfp8_weight_arg(weight_hp)
+        if isinstance(weight_unwrapped, MXFP8AllGatherWeightTensor):
+            weight_mx_dim0 = weight_unwrapped.row_mx()
+        elif isinstance(weight_unwrapped, MXTensor):
+            weight_mx_dim0 = _ensure_swizzled_mx(weight_unwrapped, use_swizzled)
+        else:
+            w_hp = (
+                weight_unwrapped._tensor
+                if isinstance(weight_unwrapped, WeightWithDynamicMXFP8CastTensor)
+                else weight_unwrapped
+            )
+            w_dim0_choice = (
+                mxfp8_dim0_cast_kernel_choice
+                if w_hp.dtype == torch.bfloat16 and w_hp.is_cuda
+                else MXFP8Dim0CastKernelChoice.TORCH
+            )
+            weight_mx_dim0 = MXTensor.to_mx(
+                w_hp,
+                w_elem_dtype,
+                block_size,
+                scale_calculation_mode,
+                kernel_preference,
+                is_swizzled_scales=use_swizzled,
+                mxfp8_dim0_cast_kernel_choice=w_dim0_choice,
+            )
         output = torch.mm(input_mx_r_dim0, weight_mx_dim0.t())
-        output = output.reshape(*input_orig_shape[:-1], output.shape[-1])
+        target_out_shape = (*input_orig_shape[:-1], output.shape[-1])
+        if output.shape != target_out_shape:
+            output = output.reshape(target_out_shape)
 
         return output
 
@@ -165,6 +257,11 @@ class mx_mm(torch.autograd.Function):
 
         input_hp_orig_shape = input_hp.shape
         input_hp_r = input_hp.reshape(-1, input_hp_orig_shape[-1])
+        use_swizzled = (
+            kernel_preference == KernelPreference.AUTO
+            and grad_output_hp_r.is_cuda
+            and not is_ROCM()
+        )
 
         # grad_output @ weight = grad_input
         grad_output_mx_dim0 = MXTensor.to_mx(
@@ -173,37 +270,54 @@ class mx_mm(torch.autograd.Function):
             block_size,
             scale_calculation_mode,
             kernel_preference,
+            is_swizzled_scales=use_swizzled,
             mxfp8_dim0_cast_kernel_choice=mxfp8_dim0_cast_kernel_choice,
         )
 
-        if (
-            kernel_preference == KernelPreference.EMULATED
-            or mxfp8_dim1_cast_kernel_choice == MXFP8Dim1CastKernelChoice.TORCH
-        ):
-            weight_hp_t_c = weight_hp.t().contiguous()
-            weight_mx_dim1 = MXTensor.to_mx(
-                weight_hp_t_c,
-                w_elem_dtype,
-                block_size,
-                kernel_preference=kernel_preference,
-                scaling_mode=scale_calculation_mode,
-                mxfp8_dim0_cast_kernel_choice=mxfp8_dim0_cast_kernel_choice,
-            )
+        weight_unwrapped = _unwrap_mxfp8_weight_arg(weight_hp)
+        if isinstance(weight_unwrapped, MXFP8AllGatherWeightTensor):
+            weight_mx_dim1 = weight_unwrapped.col_mx()
         else:
-            weight_mx_dim1 = _to_mxfp8_dim1_kernel_wrapper(
-                weight_hp,
-                block_size,
-                w_elem_dtype,
-                weight_hp.dtype,
-                kernel_preference,
-                mxfp8_dim1_cast_kernel_choice,
-                scale_calculation_mode,
+            w_hp = (
+                weight_unwrapped._tensor
+                if isinstance(weight_unwrapped, WeightWithDynamicMXFP8CastTensor)
+                else weight_unwrapped
             )
+            if (
+                kernel_preference == KernelPreference.EMULATED
+                or mxfp8_dim1_cast_kernel_choice == MXFP8Dim1CastKernelChoice.TORCH
+            ):
+                weight_hp_t_c = w_hp.t().contiguous()
+                w_dim1_choice = (
+                    mxfp8_dim0_cast_kernel_choice
+                    if weight_hp_t_c.dtype == torch.bfloat16 and weight_hp_t_c.is_cuda
+                    else MXFP8Dim0CastKernelChoice.TORCH
+                )
+                weight_mx_dim1 = MXTensor.to_mx(
+                    weight_hp_t_c,
+                    w_elem_dtype,
+                    block_size,
+                    kernel_preference=kernel_preference,
+                    scaling_mode=scale_calculation_mode,
+                    is_swizzled_scales=use_swizzled,
+                    mxfp8_dim0_cast_kernel_choice=w_dim1_choice,
+                )
+            else:
+                weight_mx_dim1 = _to_mxfp8_dim1_kernel_wrapper(
+                    w_hp,
+                    block_size,
+                    w_elem_dtype,
+                    w_hp.dtype,
+                    kernel_preference,
+                    mxfp8_dim1_cast_kernel_choice,
+                    scale_calculation_mode,
+                )
+                weight_mx_dim1 = _ensure_swizzled_mx(weight_mx_dim1, use_swizzled)
 
         grad_input = torch.mm(grad_output_mx_dim0, weight_mx_dim1.t())
-        grad_input = grad_input.reshape(
-            *grad_output_orig_shape[:-1], grad_input.shape[-1]
-        )
+        target_grad_in_shape = (*grad_output_orig_shape[:-1], grad_input.shape[-1])
+        if grad_input.shape != target_grad_in_shape:
+            grad_input = grad_input.reshape(target_grad_in_shape)
 
         # input_t @ grad_output = grad_weight
         if wgrad_with_hp:
@@ -221,6 +335,9 @@ class mx_mm(torch.autograd.Function):
                     mxfp8_dim1_cast_kernel_choice,
                     scale_calculation_mode,
                 )
+                grad_output_mx_dim1 = _ensure_swizzled_mx(
+                    grad_output_mx_dim1, use_swizzled
+                )
             else:
                 grad_output_mx_dim1 = MXTensor.to_mx(
                     grad_output_hp_r.t().contiguous(),
@@ -228,6 +345,7 @@ class mx_mm(torch.autograd.Function):
                     block_size,
                     kernel_preference=kernel_preference,
                     scaling_mode=scale_calculation_mode,
+                    is_swizzled_scales=use_swizzled,
                     mxfp8_dim0_cast_kernel_choice=mxfp8_dim0_cast_kernel_choice,
                 )
 
@@ -241,6 +359,9 @@ class mx_mm(torch.autograd.Function):
                     mxfp8_dim1_cast_kernel_choice,
                     scale_calculation_mode,
                 )
+                input_t_mx_dim0_tmp = _ensure_swizzled_mx(
+                    input_t_mx_dim0_tmp, use_swizzled
+                )
                 input_t_mx_dim0 = input_t_mx_dim0_tmp.t()
             else:
                 input_t_mx_dim0_tmp = MXTensor.to_mx(
@@ -249,10 +370,13 @@ class mx_mm(torch.autograd.Function):
                     block_size,
                     kernel_preference=kernel_preference,
                     scaling_mode=scale_calculation_mode,
+                    is_swizzled_scales=use_swizzled,
                     mxfp8_dim0_cast_kernel_choice=mxfp8_dim0_cast_kernel_choice,
                 )
                 input_t_mx_dim0 = input_t_mx_dim0_tmp.t()
             grad_weight = torch.mm(grad_output_mx_dim1, input_t_mx_dim0)
+        if grad_weight.dtype != weight_hp.dtype:
+            grad_weight = grad_weight.to(weight_hp.dtype)
 
         return (
             grad_input,
@@ -280,6 +404,7 @@ class MXFP8Linear(nn.Linear):
         kernel_preference: KernelPreference = KernelPreference.AUTO,
         scale_calculation_mode: ScaleCalculationMode = ScaleCalculationMode.RCEIL,
         wgrad_with_hp: bool = False,
+        enable_fsdp_mxfp8_all_gather: bool = False,
         **kwargs,
     ):
         """
@@ -287,11 +412,59 @@ class MXFP8Linear(nn.Linear):
             kernel_preference: Whether to use AUTO (best sm100 kernel for each operation) or EMULATED mode (torch native code with MXFP8 emulation). Default: AUTO
             scale_calculation_mode: Scale calculation method (RCEIL or FLOOR) for MXFP8 scale factor calculation. Default: RCEIL
             wgrad_with_hp: If True, compute grad_weight in high precision instead of MXFP8. Default: False
+            enable_fsdp_mxfp8_all_gather: If True, wrap weight in ``WeightWithDynamicMXFP8CastTensor`` for MXFP8-resident FSDP2 all-gather. Default: False
         """
         super().__init__(*args, **kwargs)
         self.kernel_preference = kernel_preference
         self.scale_calculation_mode = scale_calculation_mode
         self.wgrad_with_hp = wgrad_with_hp
+        self.enable_fsdp_mxfp8_all_gather = enable_fsdp_mxfp8_all_gather
+        if enable_fsdp_mxfp8_all_gather:
+            self.weight = nn.Parameter(
+                WeightWithDynamicMXFP8CastTensor(
+                    self.weight.detach(),
+                    scaling_mode=scale_calculation_mode,
+                    kernel_preference=kernel_preference,
+                    wgrad_with_hp=wgrad_with_hp,
+                ),
+                requires_grad=self.weight.requires_grad,
+            )
+
+    @classmethod
+    def from_float(
+        cls,
+        mod: nn.Linear,
+        *,
+        kernel_preference: KernelPreference = KernelPreference.AUTO,
+        scale_calculation_mode: ScaleCalculationMode = ScaleCalculationMode.RCEIL,
+        wgrad_with_hp: bool = False,
+        enable_fsdp_mxfp8_all_gather: bool = False,
+    ) -> "MXFP8Linear":
+        """Create an ``MXFP8Linear`` from an existing ``nn.Linear`` module."""
+        with torch.device("meta"):
+            new_mod = cls(
+                mod.in_features,
+                mod.out_features,
+                bias=False,
+                kernel_preference=kernel_preference,
+                scale_calculation_mode=scale_calculation_mode,
+                wgrad_with_hp=wgrad_with_hp,
+                enable_fsdp_mxfp8_all_gather=False,
+            )
+        new_mod.weight = mod.weight
+        new_mod.bias = mod.bias
+        new_mod.enable_fsdp_mxfp8_all_gather = enable_fsdp_mxfp8_all_gather
+        if enable_fsdp_mxfp8_all_gather:
+            new_mod.weight = nn.Parameter(
+                WeightWithDynamicMXFP8CastTensor(
+                    new_mod.weight.detach(),
+                    scaling_mode=scale_calculation_mode,
+                    kernel_preference=kernel_preference,
+                    wgrad_with_hp=wgrad_with_hp,
+                ),
+                requires_grad=mod.weight.requires_grad,
+            )
+        return new_mod
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         output = _to_mxfp8_then_scaled_mm(
