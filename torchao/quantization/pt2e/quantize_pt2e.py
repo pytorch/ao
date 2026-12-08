@@ -63,6 +63,8 @@ def _reject_set_grad_enabled_subgraph(model: GraphModule, api_name: str) -> None
 def prepare_pt2e(
     model: GraphModule,
     quantizer: Quantizer,
+    *,
+    fuse_bn_conv: bool = False,
 ) -> GraphModule:
     """Prepare a model for post training quantization
 
@@ -71,6 +73,11 @@ def prepare_pt2e(
       * `quantizer`: A backend specific quantizer that conveys how user want the
         model to be quantized. Tutorial for how to write a quantizer can be found here:
         https://pytorch.org/tutorials/prototype/pt2e_quantizer.html
+      * `fuse_bn_conv` (bool): Opt in to folding an input batch norm into the
+        unpadded, groups=1 conv it feeds. Defaults to False. This moves input
+        observation to the raw input and scales weights per input channel;
+        either change can reduce quantized accuracy. Conv-to-BN fusion is
+        unaffected by this flag.
 
     Return:
       A GraphModule with observer (based on quantizer annotation), ready for calibration
@@ -125,7 +132,8 @@ def prepare_pt2e(
     # TODO: check qconfig_mapping to make sure conv and bn are both configured
     # to be quantized before fusion
     # TODO: (maybe) rewrite this with subgraph_rewriter
-    _fuse_conv_bn_(model)
+    # BN-to-Conv fusion is PTQ-only here; QAT needs a training-aware rewrite.
+    _fuse_conv_bn_(model, fuse_bn_conv=fuse_bn_conv)
     _fuse_linear_bn_(model)
     model = quantizer.transform_for_annotation(model)
     quantizer.annotate(model)
@@ -149,7 +157,9 @@ def prepare_pt2e(
             assert scan_combine_fn_node.op == "get_attr"
             assert isinstance(scan_combine_fn_node.target, str)
             scan_combine_fn = model.get_submodule(scan_combine_fn_node.target)
-            prepared_scan_combine_fn = prepare_pt2e(scan_combine_fn, quantizer)
+            prepared_scan_combine_fn = prepare_pt2e(
+                scan_combine_fn, quantizer, fuse_bn_conv=fuse_bn_conv
+            )
             setattr(model, scan_combine_fn_node.target, prepared_scan_combine_fn)
     # Recursively prepare body_fn subgraphs of while_loop ops.
     for node in model.graph.nodes:
@@ -162,7 +172,9 @@ def prepare_pt2e(
             assert while_loop_body_fn_node.op == "get_attr"
             assert isinstance(while_loop_body_fn_node.target, str)
             while_loop_body_fn = model.get_submodule(while_loop_body_fn_node.target)
-            prepared_while_loop_body_fn = prepare_pt2e(while_loop_body_fn, quantizer)
+            prepared_while_loop_body_fn = prepare_pt2e(
+                while_loop_body_fn, quantizer, fuse_bn_conv=fuse_bn_conv
+            )
             setattr(model, while_loop_body_fn_node.target, prepared_while_loop_body_fn)
     return model
 
