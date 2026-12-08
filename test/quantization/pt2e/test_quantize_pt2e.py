@@ -63,6 +63,7 @@ from torchao.quantization.pt2e.quantizer.composable_quantizer import (  # noqa: 
 from torchao.quantization.pt2e.quantizer.embedding_quantizer import (  # noqa: F811
     EmbeddingQuantizer,
 )
+from torchao.quantization.pt2e.utils import _is_bn_node
 from torchao.quantization.utils import compute_error
 from torchao.testing.model_architectures import ConvWithSharedWeightInExportedModel
 from torchao.testing.pt2e._xnnpack_quantizer import (
@@ -392,6 +393,88 @@ class TestQuantizePT2E(PT2EQuantizationTestCase):
                         node.target,
                         torch.ops.aten.batch_norm.default,
                     )
+
+    @parametrize("bias", [True, False])
+    @parametrize("fanout", ["batch_norm", "residual"])
+    def test_linear_bn_fusion_skipped_for_fanout(self, bias, fanout):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(3, 3, bias=bias)
+                self.bn1 = torch.nn.BatchNorm1d(3)
+                self.bn1.running_mean.fill_(0.5)
+                self.bn1.running_var.fill_(2.0)
+                self.bn2 = None
+                if fanout == "batch_norm":
+                    self.bn2 = torch.nn.BatchNorm1d(3)
+                    self.bn2.running_mean.fill_(-0.75)
+                    self.bn2.running_var.fill_(0.25)
+
+            def forward(self, x):
+                y = self.linear(x)
+                if self.bn2 is not None:
+                    return self.bn1(y), self.bn2(y)
+                return self.bn1(y) + y
+
+        model = Model().eval()
+        example_inputs = (torch.randn(4, 3),)
+        with torch.no_grad():
+            expected = copy.deepcopy(model)(*example_inputs)
+        exported = torch.export.export(model, example_inputs, strict=True).module()
+        linear_state = copy.deepcopy(exported.linear.state_dict())
+        prepared = prepare_pt2e(exported, XNNPACKQuantizer())
+
+        torch.testing.assert_close(prepared(*example_inputs), expected)
+        torch.testing.assert_close(
+            prepared.linear.state_dict(), linear_state, rtol=0, atol=0
+        )
+        self.assertEqual(
+            sum(_is_bn_node(node) for node in prepared.graph.nodes),
+            2 if fanout == "batch_norm" else 1,
+        )
+
+    def test_linear_bn_fusion_with_shape_user(self):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(3, 5, bias=False)
+                self.bn = torch.nn.BatchNorm1d(5)
+                self.bn.running_mean.fill_(0.5)
+                self.bn.running_var.fill_(2.0)
+
+            def forward(self, x):
+                y = self.linear(x)
+                return self.bn(y), y.size(0), y.numel()
+
+        model = Model().eval()
+        inputs = [(torch.randn(batch, 3),) for batch in (4, 7)]
+        with torch.no_grad():
+            reference = copy.deepcopy(model)
+            expected = [reference(*args) for args in inputs]
+        exported = torch.export.export(
+            model,
+            inputs[0],
+            dynamic_shapes=({0: torch.export.Dim("batch")},),
+            strict=True,
+        ).module()
+        graph = exported.graph
+        linear = next(
+            node for node in graph.nodes if node.target == torch.ops.aten.linear.default
+        )
+        output = next(node for node in graph.nodes if node.op == "output")
+        # Export can derive both sizes from the input. Read them from Linear instead.
+        with graph.inserting_before(output):
+            batch = graph.call_function(torch.ops.aten.sym_size.int, (linear, 0))
+            numel = graph.call_function(torch.ops.aten.sym_numel.default, (linear,))
+        output.args = ((output.args[0][0], batch, numel),)
+        graph.eliminate_dead_code()
+        graph.lint()
+        exported.recompile()
+
+        prepared = prepare_pt2e(exported, XNNPACKQuantizer())
+        for args, ref in zip(inputs, expected):
+            torch.testing.assert_close(prepared(*args), ref)
+        self.assertFalse(any(_is_bn_node(node) for node in prepared.graph.nodes))
 
     def test_linear_bn_fusion_skipped_for_3d_input(self):
         """Verify that Linear+BN fusion is skipped when input is >2-D.
