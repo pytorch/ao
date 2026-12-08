@@ -12,7 +12,7 @@ import warnings
 from functools import reduce
 from importlib.metadata import version
 from math import gcd
-from typing import Any, Optional, Union
+from typing import Any, Callable, Optional, Union
 
 import torch
 import torch.nn.utils.parametrize as parametrize
@@ -544,12 +544,12 @@ def _implements_common_tensor_ops(cls):
         )
         _optional_tensor_shape_match = True
         if hasattr(self, "optional_tensor_data_names"):
-            # either both are None or both are not Tensors and the shape match
+            # either both are None or both are Tensors and the shape match
             _optional_tensor_shape_match = all(
-                (
-                    getattr(self, t_name).shape == getattr(src, t_name).shape
-                    if getattr(self, t_name) is not None
-                    else getattr(src, t_name) is None
+                (getattr(self, t_name) is None) == (getattr(src, t_name) is None)
+                and (
+                    getattr(self, t_name) is None
+                    or getattr(self, t_name).shape == getattr(src, t_name).shape
                 )
                 for t_name in self.optional_tensor_data_names
             )
@@ -573,6 +573,20 @@ def _implements_common_tensor_ops(cls):
             and _optional_tensor_shape_match
             and _attr_match
             and _optional_attr_match
+        )
+
+    @implements(aten.equal.default)
+    def _(func, types, args, kwargs):
+        self, other = args
+        if (
+            type(self) is not type(other)
+            or self.dtype != other.dtype
+            or not _same_metadata(self, other)
+        ):
+            return False
+        return all(
+            torch.equal(getattr(self, tensor_name), getattr(other, tensor_name))
+            for tensor_name in self.__tensor_flatten__()[0]
         )
 
     @implements(aten.copy_.default)
@@ -1103,7 +1117,7 @@ def fill_defaults(args, n, defaults_tail):
 
 
 def is_ROCM():
-    return torch.cuda.is_available() and torch.version.hip is not None
+    return torch.version.hip is not None and torch.cuda.is_available()
 
 
 def is_MI300():
@@ -1171,6 +1185,26 @@ def is_cuda_version_at_least(major: int, minor: int) -> bool:
         return False
     cuda_major, cuda_minor = map(int, cuda_version.split(".")[:2])
     return (cuda_major, cuda_minor) >= (major, minor)
+
+
+def _is_cuda_build_at_least(major: int, minor: int) -> bool:
+    # unlike is_cuda_version_at_least, never calls torch.cuda.is_available()
+    if torch.version.cuda is None:
+        return False
+    cuda_major, cuda_minor = map(int, torch.version.cuda.split(".")[:2])
+    return (cuda_major, cuda_minor) >= (major, minor)
+
+
+def _lazy_device_check(probe: Callable[[], bool]) -> Callable[[], bool]:
+    # Runs a GPU check on first use instead of at import, caches the result, and
+    # lets torch.compile treat it as a constant instead of tracing the query.
+    cached = functools.cache(probe)
+
+    @torch.compiler.assume_constant_result
+    def check() -> bool:
+        return cached()
+
+    return check
 
 
 def _cpu_is_amx_tile_supported() -> bool:

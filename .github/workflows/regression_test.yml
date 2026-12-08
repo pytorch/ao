@@ -47,6 +47,8 @@ jobs:
       contents: read
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
     with:
+      # HF readers are skipped here; PARQ reloads only local test files.
+      hf-cache: false
       timeout: 180
       runner: ${{ matrix.runs-on }}
       gpu-arch-type: ${{ matrix.gpu-arch-type }}
@@ -76,7 +78,8 @@ jobs:
         fi
         python -m pip install --upgrade pip
         pip install ${{ matrix.torch-spec }}
-        pip install -r dev-requirements.txt
+        pip install uv==0.13.7
+        uv pip install -r dev-requirements.txt
         pip install . --no-build-isolation
         export CONDA=$(dirname $(dirname $(which conda)))
         export LD_LIBRARY_PATH=$CONDA/lib/:$LD_LIBRARY_PATH
@@ -87,7 +90,14 @@ jobs:
         # redundant. They now run in dedicated workflows instead:
         #   - regression_test_pt2e_cpu.yml (full PT2E suite on CPU)
         #   - regression_test_pt2e_gpu.yml (GPU-relevant PT2E, slow x86 tests excluded)
-        pytest test --verbose -s --ignore=test/quantization/pt2e
+        # Four workers bound GPU-memory and compiler concurrency on CUDA legs.
+        # CPU legs keep their existing serial command.
+        if [ "${{ matrix.gpu-arch-type }}" = "cuda" ]; then
+          OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 TORCHINDUCTOR_COMPILE_THREADS=1 \
+            pytest test --verbose -n 4 --dist=worksteal --ignore=test/quantization/pt2e
+        else
+          pytest test --verbose -s --ignore=test/quantization/pt2e
+        fi
   test:
     strategy:
       fail-fast: false
@@ -109,6 +119,8 @@ jobs:
 
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
     with:
+      # HF readers are skipped here; PARQ reloads only local test files.
+      hf-cache: false
       timeout: 180
       runner: ${{ matrix.runs-on }}
       gpu-arch-type: ${{ matrix.gpu-arch-type }}
@@ -120,7 +132,8 @@ jobs:
         python -m pip install --upgrade pip
         pip install ${{ matrix.torch-spec }}
         sed -i '${{ matrix.dev-requirements-overrides }}' dev-requirements.txt
-        pip install -r dev-requirements.txt
+        pip install uv==0.13.7
+        uv pip install -r dev-requirements.txt
         pip install . --no-build-isolation
         export CONDA=$(dirname $(dirname $(which conda)))
         export LD_LIBRARY_PATH=$CONDA/lib/:$LD_LIBRARY_PATH
@@ -131,4 +144,11 @@ jobs:
         # redundant. They now run in dedicated workflows instead:
         #   - regression_test_pt2e_cpu.yml (full PT2E suite on CPU)
         #   - regression_test_pt2e_gpu.yml (GPU-relevant PT2E, slow x86 tests excluded)
-        pytest test --verbose -s --ignore=test/quantization/pt2e
+        # Four workers bound GPU-memory and compiler concurrency on CUDA legs.
+        # CPU legs keep their existing serial command.
+        if [ "${{ matrix.gpu-arch-type }}" = "cuda" ]; then
+          OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 TORCHINDUCTOR_COMPILE_THREADS=1 \
+            pytest test --verbose -n 4 --dist=worksteal --ignore=test/quantization/pt2e
+        else
+          pytest test --verbose -s --ignore=test/quantization/pt2e
+        fi
