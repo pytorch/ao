@@ -254,6 +254,15 @@ def _swizzle_aware_slice(
 
     M, K = x.shape[0], x.shape[1]
 
+    if (
+        not x.is_swizzled_scales
+        and not x.qdata.is_contiguous()
+        and x.qdata.t().is_contiguous()
+        and dim in (0, 1)
+    ):
+        d_t, s_t = _swizzle_aware_slice(x.t(), 1 - dim, start, end, step)
+        return d_t.contiguous().t(), s_t.contiguous().t()
+
     # The scale manipulations below assume a flattened scale. For now, we
     # flatten the scale, go through the calculations below, and then reshape
     # it back to the format which matches the shape of `qdata`.

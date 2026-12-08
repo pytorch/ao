@@ -405,6 +405,7 @@ class MXFP8Linear(nn.Linear):
         scale_calculation_mode: ScaleCalculationMode = ScaleCalculationMode.RCEIL,
         wgrad_with_hp: bool = False,
         enable_fsdp_mxfp8_all_gather: bool = False,
+        fsdp_all_gather_both_orientations: bool = False,
         **kwargs,
     ):
         """
@@ -413,22 +414,30 @@ class MXFP8Linear(nn.Linear):
             scale_calculation_mode: Scale calculation method (RCEIL or FLOOR) for MXFP8 scale factor calculation. Default: RCEIL
             wgrad_with_hp: If True, compute grad_weight in high precision instead of MXFP8. Default: False
             enable_fsdp_mxfp8_all_gather: If True, wrap weight in ``WeightWithDynamicMXFP8CastTensor`` for MXFP8-resident FSDP2 all-gather. Default: False
+            fsdp_all_gather_both_orientations: If True, all-gather both rowwise and colwise MXFP8 shards (required when combining ``reshard_after_forward=True`` with ``torch.utils.checkpoint``). Default: False
         """
         super().__init__(*args, **kwargs)
         self.kernel_preference = kernel_preference
         self.scale_calculation_mode = scale_calculation_mode
         self.wgrad_with_hp = wgrad_with_hp
         self.enable_fsdp_mxfp8_all_gather = enable_fsdp_mxfp8_all_gather
+        self.fsdp_all_gather_both_orientations = fsdp_all_gather_both_orientations
         if enable_fsdp_mxfp8_all_gather:
-            self.weight = nn.Parameter(
-                WeightWithDynamicMXFP8CastTensor(
-                    self.weight.detach(),
-                    scaling_mode=scale_calculation_mode,
-                    kernel_preference=kernel_preference,
-                    wgrad_with_hp=wgrad_with_hp,
-                ),
-                requires_grad=self.weight.requires_grad,
-            )
+            if not isinstance(self.weight, WeightWithDynamicMXFP8CastTensor):
+                self.weight = nn.Parameter(
+                    WeightWithDynamicMXFP8CastTensor(
+                        self.weight.detach(),
+                        scaling_mode=scale_calculation_mode,
+                        kernel_preference=kernel_preference,
+                        wgrad_with_hp=wgrad_with_hp,
+                        all_gather_both_orientations=fsdp_all_gather_both_orientations,
+                    ),
+                    requires_grad=self.weight.requires_grad,
+                )
+            else:
+                self.weight._all_gather_both_orientations = (
+                    fsdp_all_gather_both_orientations
+                )
 
     @classmethod
     def from_float(
@@ -439,6 +448,7 @@ class MXFP8Linear(nn.Linear):
         scale_calculation_mode: ScaleCalculationMode = ScaleCalculationMode.RCEIL,
         wgrad_with_hp: bool = False,
         enable_fsdp_mxfp8_all_gather: bool = False,
+        fsdp_all_gather_both_orientations: bool = False,
     ) -> "MXFP8Linear":
         """Create an ``MXFP8Linear`` from an existing ``nn.Linear`` module."""
         with torch.device("meta"):
@@ -450,20 +460,28 @@ class MXFP8Linear(nn.Linear):
                 scale_calculation_mode=scale_calculation_mode,
                 wgrad_with_hp=wgrad_with_hp,
                 enable_fsdp_mxfp8_all_gather=False,
+                fsdp_all_gather_both_orientations=fsdp_all_gather_both_orientations,
             )
         new_mod.weight = mod.weight
         new_mod.bias = mod.bias
         new_mod.enable_fsdp_mxfp8_all_gather = enable_fsdp_mxfp8_all_gather
+        new_mod.fsdp_all_gather_both_orientations = fsdp_all_gather_both_orientations
         if enable_fsdp_mxfp8_all_gather:
-            new_mod.weight = nn.Parameter(
-                WeightWithDynamicMXFP8CastTensor(
-                    new_mod.weight.detach(),
-                    scaling_mode=scale_calculation_mode,
-                    kernel_preference=kernel_preference,
-                    wgrad_with_hp=wgrad_with_hp,
-                ),
-                requires_grad=mod.weight.requires_grad,
-            )
+            if not isinstance(new_mod.weight, WeightWithDynamicMXFP8CastTensor):
+                new_mod.weight = nn.Parameter(
+                    WeightWithDynamicMXFP8CastTensor(
+                        new_mod.weight.detach(),
+                        scaling_mode=scale_calculation_mode,
+                        kernel_preference=kernel_preference,
+                        wgrad_with_hp=wgrad_with_hp,
+                        all_gather_both_orientations=fsdp_all_gather_both_orientations,
+                    ),
+                    requires_grad=mod.weight.requires_grad,
+                )
+            else:
+                new_mod.weight._all_gather_both_orientations = (
+                    fsdp_all_gather_both_orientations
+                )
         return new_mod
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:

@@ -253,9 +253,10 @@ def _resolve_fsdp_param_group(
 @dataclass
 class _MXFP8ShardCache:
     """
-    Mutable cache shared across ``detach`` / ``alias`` views of a sharded parameter
-    so in-place optimizer updates (e.g., ``AdamW`` / ``SGD`` operating on ``param.detach()``)
-    automatically invalidate cached MXFP8 shards.
+    Mutable cache shared across alias/identity views (``detach``, ``alias``, ``view``,
+    ``as_strided``) of a sharded parameter so in-place updates (e.g., ``AdamW`` / ``SGD``
+    or ``param.to_local().zero_()``) automatically invalidate cached MXFP8 shards via
+    both explicit mutation hooks and ``_version`` / ``data_ptr`` tracking.
     """
 
     row_qdata: Optional[torch.Tensor] = None
@@ -265,6 +266,8 @@ class _MXFP8ShardCache:
     col_scale_u8: Optional[torch.Tensor] = None
     valid: bool = False
     device: Optional[torch.device] = None
+    version: int = -1
+    data_ptr: int = 0
 
     def invalidate(self) -> None:
         self.valid = False
@@ -272,14 +275,18 @@ class _MXFP8ShardCache:
 
 @dataclass
 class _MXFP8UnshardedViews:
-    """Mutable container shared across ``as_strided`` / ``detach`` aliases of an unsharded FSDP param."""
+    """
+    Mutable container shared across ``as_strided`` / ``detach`` aliases of an unsharded FSDP param.
+
+    Only holds views into FSDP2-managed ``all_gather_outputs`` and ``_unsharded_inner_tensors``
+    buffers so ``FSDPParam.free_unsharded_param()`` releases 100% of unsharded storage on reshard.
+    """
 
     row_qdata: Optional[torch.Tensor] = None
     row_scale_e8m0: Optional[torch.Tensor] = None
+    persistent_row_scale_e8m0: Optional[torch.Tensor] = None
     col_qdata: Optional[torch.Tensor] = None
     col_scale_u8: Optional[torch.Tensor] = None
-    row_mx_cache: Optional[MXTensor] = None
-    col_mx_cache: Optional[MXTensor] = None
 
     def update(
         self,
@@ -293,8 +300,6 @@ class _MXFP8UnshardedViews:
         self.row_scale_e8m0 = row_scale_e8m0
         self.col_qdata = col_qdata
         self.col_scale_u8 = col_scale_u8
-        self.row_mx_cache = None
-        self.col_mx_cache = None
 
 
 class MXFP8AllGatherWeightTensor(TorchAOBaseTensor):
@@ -369,15 +374,17 @@ class MXFP8AllGatherWeightTensor(TorchAOBaseTensor):
 
     def row_mx(self) -> MXTensor:
         """Return the unsharded rowwise ``MXTensor`` of shape ``(N, K)`` for forward GEMM."""
-        if self._views.row_mx_cache is not None:
-            return self._views.row_mx_cache
         if not self.has_row_mx():
             raise RuntimeError(
-                "MXFP8AllGatherWeightTensor does not hold rowwise MXFP8 data in this pass"
+                "MXFP8AllGatherWeightTensor does not hold rowwise MXFP8 data in this pass "
+                "(for example, recompute-forward during PRE_BACKWARD under activation "
+                "checkpointing with reshard_after_forward=True). Set "
+                "fsdp_all_gather_both_orientations=True on MXFP8Linear / MXFP8TrainingOpConfig "
+                "(or all_gather_both_orientations=True on WeightWithDynamicMXFP8CastTensor)."
             )
         assert self._views.row_qdata is not None
         assert self._views.row_scale_e8m0 is not None
-        mx = MXTensor(
+        return MXTensor(
             self._views.row_qdata,
             self._views.row_scale_e8m0,
             self._elem_dtype,
@@ -387,18 +394,15 @@ class MXFP8AllGatherWeightTensor(TorchAOBaseTensor):
             None,
             self._is_swizzled_scales,
         )
-        self._views.row_mx_cache = mx
-        return mx
 
     def col_mx(self) -> MXTensor:
         """
         Return the unsharded colwise ``MXTensor`` of shape ``(K, N)`` for backward ``dgrad`` GEMM.
 
         Performs only a 1-byte layout transpose on gathered ``(N, K)`` FP8 codes and
-        ``(N // 32, K)`` E8M0 scales with zero BF16 unpack and zero re-quantization.
+        ``(N // 32, K)`` E8M0 scales with zero BF16 unpack and zero re-quantization, without
+        retaining newly allocated buffers on the persistent unsharded parameter across resharding.
         """
-        if self._views.col_mx_cache is not None:
-            return self._views.col_mx_cache
         if not self.has_col_mx():
             raise RuntimeError(
                 "MXFP8AllGatherWeightTensor does not hold colwise MXFP8 data in this pass"
@@ -417,7 +421,7 @@ class MXFP8AllGatherWeightTensor(TorchAOBaseTensor):
             )
         else:
             scale_e8m0 = scale_kn_u8.view(torch.float8_e8m0fnu)
-        mx = MXTensor(
+        return MXTensor(
             qdata_kn,
             scale_e8m0,
             self._elem_dtype,
@@ -427,8 +431,6 @@ class MXFP8AllGatherWeightTensor(TorchAOBaseTensor):
             None,
             self._is_swizzled_scales,
         )
-        self._views.col_mx_cache = mx
-        return mx
 
     def dequantize(self, output_dtype: Optional[torch.dtype] = None) -> torch.Tensor:
         target_dtype = output_dtype if output_dtype is not None else self.dtype
@@ -451,6 +453,8 @@ class MXFP8AllGatherWeightTensor(TorchAOBaseTensor):
             tensors.append("_row_qdata_flat")
         if self._views.row_scale_e8m0 is not None:
             tensors.append("_row_scale_flat")
+        if self._views.persistent_row_scale_e8m0 is not None:
+            tensors.append("_persistent_row_scale_flat")
         if self._views.col_qdata is not None:
             tensors.append("_col_qdata_flat")
         if self._views.col_scale_u8 is not None:
@@ -473,6 +477,8 @@ class MXFP8AllGatherWeightTensor(TorchAOBaseTensor):
             return self._views.row_qdata
         if name == "_row_scale_flat":
             return self._views.row_scale_e8m0
+        if name == "_persistent_row_scale_flat":
+            return self._views.persistent_row_scale_e8m0
         if name == "_col_qdata_flat":
             return self._views.col_qdata
         if name == "_col_scale_flat":
@@ -486,6 +492,7 @@ class MXFP8AllGatherWeightTensor(TorchAOBaseTensor):
         views = _MXFP8UnshardedViews(
             row_qdata=inner_tensors.get("_row_qdata_flat"),
             row_scale_e8m0=inner_tensors.get("_row_scale_flat"),
+            persistent_row_scale_e8m0=inner_tensors.get("_persistent_row_scale_flat"),
             col_qdata=inner_tensors.get("_col_qdata_flat"),
             col_scale_u8=inner_tensors.get("_col_scale_flat"),
         )
@@ -712,6 +719,8 @@ class WeightWithDynamicMXFP8CastTensor(TorchAOBaseTensor):
             and self._cache.col_qdata is not None
             and self._cache.col_scale_u8 is not None
             and self._cache.device == self._tensor.device
+            and self._cache.version == self._tensor._version
+            and self._cache.data_ptr == self._tensor.data_ptr()
         )
 
     @torch.no_grad()
@@ -775,6 +784,8 @@ class WeightWithDynamicMXFP8CastTensor(TorchAOBaseTensor):
         self._cache.col_qdata = col_mx_t.qdata.t().contiguous()
         self._cache.col_scale_u8 = col_mx_t.scale.view(torch.uint8).t().contiguous()
         self._cache.device = self._tensor.device
+        self._cache.version = self._tensor._version
+        self._cache.data_ptr = self._tensor.data_ptr()
         self._cache.valid = True
 
     def __repr__(self) -> str:
@@ -848,11 +859,32 @@ class WeightWithDynamicMXFP8CastTensor(TorchAOBaseTensor):
             kwargs = {}
         if func in (aten.detach.default, aten.alias.default):
             src = args[0]
-            return cls(
+            out_wrapper = cls(
                 func(src._tensor),
                 _cache=src._cache,
                 **src._config_kwargs(),
             )
+            out_wrapper._fsdp_param_group_ref = src._fsdp_param_group_ref
+            return out_wrapper
+
+        if func in (aten.view.default, aten.as_strided.default) and isinstance(
+            args[0], cls
+        ):
+            src = args[0]
+            out_tensor = func(src._tensor, *args[1:], **kwargs)
+            same_view = (
+                out_tensor.shape == src._tensor.shape
+                and out_tensor.stride() == src._tensor.stride()
+                and out_tensor.storage_offset() == src._tensor.storage_offset()
+            )
+            out_wrapper = cls(
+                out_tensor,
+                _cache=src._cache if same_view else None,
+                **src._config_kwargs(),
+            )
+            if same_view:
+                out_wrapper._fsdp_param_group_ref = src._fsdp_param_group_ref
+            return out_wrapper
 
         if func is aten.copy_.default:
             dst = args[0]
@@ -1029,13 +1061,13 @@ class WeightWithDynamicMXFP8CastTensor(TorchAOBaseTensor):
                 )
             if (
                 extra_tensors
-                and target._views.row_scale_e8m0 is not None
+                and target._views.persistent_row_scale_e8m0 is not None
                 and row_scale_e8m0 is not None
             ):
-                target._views.row_scale_e8m0.view(torch.uint8).copy_(
+                target._views.persistent_row_scale_e8m0.view(torch.uint8).copy_(
                     row_scale_e8m0.view(torch.uint8)
                 )
-                row_scale_e8m0 = target._views.row_scale_e8m0
+                row_scale_e8m0 = target._views.persistent_row_scale_e8m0
             target.update_from_all_gather(
                 row_qdata=row_qdata,
                 row_scale_e8m0=row_scale_e8m0,
@@ -1044,9 +1076,24 @@ class WeightWithDynamicMXFP8CastTensor(TorchAOBaseTensor):
             )
             return None
 
+        persistent_row_scale_e8m0: Optional[torch.Tensor] = None
+        if swizzled and not row_wire_swizzled:
+            if extra_tensors and row_scale_e8m0 is not None:
+                persistent_row_scale_e8m0 = row_scale_e8m0
+            else:
+                scale_m, scale_k = hp_data_dims_to_swizzled_scale_dims_mx(
+                    orig_rows, orig_cols
+                )
+                persistent_u8 = torch.empty(
+                    (scale_m, scale_k), dtype=torch.uint8, device=device
+                )
+                extra_tensors.append(persistent_u8)
+                persistent_row_scale_e8m0 = persistent_u8.view(torch.float8_e8m0fnu)
+
         views = _MXFP8UnshardedViews(
             row_qdata=row_qdata,
             row_scale_e8m0=row_scale_e8m0,
+            persistent_row_scale_e8m0=persistent_row_scale_e8m0,
             col_qdata=col_qdata,
             col_scale_u8=col_scale_u8,
         )

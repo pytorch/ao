@@ -782,8 +782,38 @@ class MXTensor(TorchAOBaseTensor):
         orig_shape, is_transposed, wire_is_swizzled = metadata
         orig_rows, orig_cols = int(orig_shape[0]), int(orig_shape[1])
         qdata_gathered, scale_wire = all_gather_outputs
-        extra_tensors: tuple[torch.Tensor, ...] = ()
+        target_orig_dtype = param_dtype if param_dtype is not None else self.orig_dtype
 
+        if out is not None:
+            target = out._local_tensor if isinstance(out, DTensor) else out
+            if not isinstance(target, MXTensor):
+                raise RuntimeError(
+                    f"Expected out to be MXTensor or DTensor(_local_tensor=MXTensor), got {type(out)}"
+                )
+            if is_transposed:
+                target.qdata.copy_(qdata_gathered.reshape(orig_rows, orig_cols))
+                target.scale.t().view(torch.uint8).copy_(
+                    scale_wire.reshape(orig_rows // self.block_size, orig_cols).t()
+                )
+            else:
+                qdata_out = qdata_gathered.reshape(orig_rows, orig_cols)
+                scale_out, extra_tensors = _unpack_scale_from_wire(
+                    scale_wire,
+                    orig_rows,
+                    orig_cols,
+                    self.block_size,
+                    bool(self.is_swizzled_scales),
+                    wire_is_swizzled,
+                )
+                target.qdata = qdata_out
+                if extra_tensors:
+                    target.scale.view(torch.uint8).copy_(scale_out.view(torch.uint8))
+                else:
+                    target.scale = scale_out
+            target.orig_dtype = target_orig_dtype
+            return None
+
+        extra_tensors: tuple[torch.Tensor, ...] = ()
         if is_transposed:
             qdata_kn = qdata_gathered.reshape(orig_rows, orig_cols).t().contiguous()
             scale_kn = (
@@ -805,22 +835,6 @@ class MXTensor(TorchAOBaseTensor):
                 bool(self.is_swizzled_scales),
                 wire_is_swizzled,
             )
-
-        target_orig_dtype = param_dtype if param_dtype is not None else self.orig_dtype
-        if out is not None:
-            target = out._local_tensor if isinstance(out, DTensor) else out
-            if not isinstance(target, MXTensor):
-                raise RuntimeError(
-                    f"Expected out to be MXTensor or DTensor(_local_tensor=MXTensor), got {type(out)}"
-                )
-            if extra_tensors and not is_transposed:
-                target.qdata = qdata_out
-                target.scale.view(torch.uint8).copy_(scale_out.view(torch.uint8))
-            else:
-                target.qdata = qdata_out
-                target.scale = scale_out
-            target.orig_dtype = target_orig_dtype
-            return None
 
         unsharded = MXTensor(
             qdata_out,

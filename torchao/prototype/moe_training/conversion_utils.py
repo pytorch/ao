@@ -124,12 +124,17 @@ def _swap_params(
                                 scaling_mode=config.scale_calculation_mode,
                                 kernel_preference=config.kernel_preference,
                                 wgrad_with_hp=config.wgrad_with_hp,
+                                all_gather_both_orientations=config.fsdp_all_gather_both_orientations,
                             ),
                             requires_grad=param.requires_grad,
                         )
                         setattr(module, param_name, new_param)
                         logger.info(
                             f"Swapped {cur_fqn}.{param_name} to WeightWithDynamicMXFP8CastTensor"
+                        )
+                    else:
+                        param.data._all_gather_both_orientations = (
+                            config.fsdp_all_gather_both_orientations
                         )
                 elif not isinstance(param.data, TrainingWeightWrapperBaseTensor):
                     new_param = nn.Parameter(
