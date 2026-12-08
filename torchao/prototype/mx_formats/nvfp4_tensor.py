@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 import torch
+import torch.nn.functional as F
 from torch.utils._python_dispatch import return_and_correct_aliasing
 
 from torchao.prototype.mx_formats.constants import F4_E2M1_MAX, F8E4M3_MAX
@@ -34,7 +35,7 @@ from torchao.prototype.mx_formats.utils import (
 from torchao.quantization.quantize_.common import (
     QuantizeTensorKwargs,
 )
-from torchao.utils import TorchAOBaseTensor, fill_defaults
+from torchao.utils import TorchAOBaseTensor, ceil_div, fill_defaults
 
 E4M3_EPS = torch.finfo(torch.float8_e4m3fn).tiny
 
@@ -76,6 +77,7 @@ class NVFP4Tensor(TorchAOBaseTensor):
         "is_swizzled_scales",
         "use_triton_kernel",
         "act_quant_kwargs",
+        "orig_shape",
     ]
 
     def __new__(
@@ -89,14 +91,17 @@ class NVFP4Tensor(TorchAOBaseTensor):
         is_swizzled_scales=False,
         use_triton_kernel=False,
         act_quant_kwargs=None,
+        orig_shape=None,
     ):
         # FP4 tensor size handling two paths, contiguous or not
-        new_size = qdata.size()
-
-        new_size = tensor_size_fp4x2_to_hp(
-            new_size,
-            qdata.stride(-2) > qdata.stride(-1),
-        )
+        if orig_shape is not None:
+            new_size = tuple(orig_shape)
+        else:
+            new_size = qdata.size()
+            new_size = tensor_size_fp4x2_to_hp(
+                new_size,
+                qdata.stride(-2) > qdata.stride(-1),
+            )
 
         self = torch.Tensor._make_wrapper_subclass(
             cls,
@@ -120,6 +125,7 @@ class NVFP4Tensor(TorchAOBaseTensor):
         self.is_swizzled_scales = is_swizzled_scales
         self.use_triton_kernel = use_triton_kernel
         self.act_quant_kwargs = act_quant_kwargs
+        self.orig_shape = tuple(orig_shape) if orig_shape is not None else None
         return self
 
     def __repr__(self):
@@ -137,6 +143,8 @@ class NVFP4Tensor(TorchAOBaseTensor):
         is_swizzled_scales: bool = False,
         use_triton_kernel: bool = False,
         act_quant_kwargs: Optional[QuantizeTensorToNVFP4Kwargs] = None,
+        pad_m_to: int = 1,
+        pad_k_to: Optional[int] = None,
     ):
         """Convert high precision tensor to NVFP4 format.
 
@@ -150,12 +158,26 @@ class NVFP4Tensor(TorchAOBaseTensor):
             is_swizzled_scales: If True, store scales in swizzled format for faster matrix multiplication
             use_triton_kernel: If True, use Triton kernel for quantization
             act_quant_kwargs: If specified, config for quantizing the activation
+            pad_m_to: Alignment for second-to-last dim (padding with zeros if needed)
+            pad_k_to: Alignment for last dim (defaults to `block_size`, padded with zeros if needed)
 
         Returns:
             NVFP4Tensor: Quantized tensor in NVFP4 format
         """
         assert len(data_hp.shape) in (2, 3), "unsupported"
-        leading_dims, M, K = data_hp.shape[:-2], data_hp.shape[-2], data_hp.shape[-1]
+        orig_hp_shape = tuple(data_hp.shape)
+        leading_dims, orig_M, orig_K = (
+            data_hp.shape[:-2],
+            data_hp.shape[-2],
+            data_hp.shape[-1],
+        )
+        pad_k_align = block_size if pad_k_to is None else math.lcm(block_size, pad_k_to)
+        M = ceil_div(orig_M, pad_m_to) * pad_m_to
+        K = ceil_div(orig_K, pad_k_align) * pad_k_align
+        needs_pad = (M != orig_M) or (K != orig_K)
+        if needs_pad:
+            assert data_hp.is_contiguous(), "Only support contiguous data for now"
+            data_hp = F.pad(data_hp, (0, K - orig_K, 0, M - orig_M), value=0.0)
 
         if use_triton_kernel:
             assert is_swizzled_scales, "Triton kernel only supports swizzled scales"
@@ -168,10 +190,17 @@ class NVFP4Tensor(TorchAOBaseTensor):
                 data_hp, block_size, per_tensor_scale
             )
             if is_swizzled_scales:
-                scale_shape = (math.prod(leading_dims) * M, K // block_size)
-                blockwise_scales = to_blocked(
-                    blockwise_scales.view(scale_shape)
-                ).flatten()
+                if len(leading_dims) == 0:
+                    blockwise_scales = to_blocked(
+                        blockwise_scales.view(M, K // block_size)
+                    ).flatten()
+                else:
+                    num_experts = math.prod(leading_dims)
+                    scales_3d = blockwise_scales.view(num_experts, M, K // block_size)
+                    blockwise_scales = torch.stack(
+                        [to_blocked(scales_3d[i]) for i in range(num_experts)],
+                        dim=0,
+                    )
 
         if is_swizzled_scales:
             scale_M, scale_K = hp_data_dims_to_swizzled_scale_dims_nvfp4(M, K)
@@ -191,10 +220,19 @@ class NVFP4Tensor(TorchAOBaseTensor):
             is_swizzled_scales,
             use_triton_kernel,
             act_quant_kwargs,
+            orig_shape=orig_hp_shape if needs_pad else None,
         )
 
     # Do not force the NVFP4Tensor type on the returned tensor
     __torch_function__ = torch._C._disabled_torch_function_impl
+
+    def _padded_shape(self) -> tuple[int, ...]:
+        return tuple(
+            tensor_size_fp4x2_to_hp(
+                self.qdata.size(),
+                self.qdata.stride(-2) > self.qdata.stride(-1),
+            )
+        )
 
     def dequantize(self, output_dtype: Optional[torch.dtype] = None) -> torch.Tensor:
         """Convert NVFP4Tensor back to high precision dtype.
@@ -208,18 +246,15 @@ class NVFP4Tensor(TorchAOBaseTensor):
         if output_dtype is None:
             output_dtype = self.dtype
         is_transposed = self.qdata.stride(-2) < self.qdata.stride(-1)
-        if is_transposed:
-            leading_dims, M, K = self.shape[:-2], self.shape[-1], self.shape[-2]
-        else:
-            leading_dims, M, K = self.shape[:-2], self.shape[-2], self.shape[-1]
         data = self.qdata.transpose(-2, -1) if is_transposed else self.qdata
+        leading_dims, M, K = data.shape[:-2], data.shape[-2], data.shape[-1] * 2
         data_unpacked = unpack_uint4(data.contiguous().view(torch.uint8))
         data_f32 = f4_unpacked_to_f32(data_unpacked)
 
         data_f32 = data_f32.view(
             *leading_dims, M, K // self.block_size, self.block_size
         )
-        scale_e4m3_reshaped = self.get_hp_scales().view(
+        scale_e4m3_reshaped = self._get_hp_scales_padded().view(
             *leading_dims, M, K // self.block_size, 1
         )
         data_scaled = data_f32 * scale_e4m3_reshaped.to(torch.float32)
@@ -228,26 +263,30 @@ class NVFP4Tensor(TorchAOBaseTensor):
         if is_transposed:
             result = result.transpose(-2, -1)
 
+        if self.orig_shape is not None:
+            result = result[..., : self.orig_shape[-2], : self.orig_shape[-1]]
+
         return result
 
-    def get_hp_scales(self) -> torch.Tensor:
-        """Get the scales of the NVFP4Tensor in float32.
-
-        Returns:
-            torch.Tensor: Scales of the NVFP4Tensor
-        """
+    def _get_hp_scales_padded(self) -> torch.Tensor:
         is_transposed = self.qdata.stride(-2) < self.qdata.stride(-1)
-        if is_transposed:
-            leading_dims, M, K = self.shape[:-2], self.shape[-1], self.shape[-2]
-            scale_e4m3 = self.scale.transpose(-2, -1)
-        else:
-            leading_dims, M, K = self.shape[:-2], self.shape[-2], self.shape[-1]
-            scale_e4m3 = self.scale
+        data = self.qdata.transpose(-2, -1) if is_transposed else self.qdata
+        leading_dims, M, K = data.shape[:-2], data.shape[-2], data.shape[-1] * 2
+        scale_e4m3 = self.scale.transpose(-2, -1) if is_transposed else self.scale
 
         if self.is_swizzled_scales:
-            scale_e4m3 = from_blocked(
-                scale_e4m3, math.prod(leading_dims) * M, K // self.block_size
-            )
+            if len(leading_dims) == 0:
+                scale_e4m3 = from_blocked(scale_e4m3, M, K // self.block_size)
+            else:
+                num_experts = math.prod(leading_dims)
+                scale_e4m3_flat = scale_e4m3.reshape(num_experts, -1)
+                scale_e4m3 = torch.stack(
+                    [
+                        from_blocked(scale_e4m3_flat[i], M, K // self.block_size)
+                        for i in range(num_experts)
+                    ],
+                    dim=0,
+                )
             scale_e4m3 = scale_e4m3.view(*leading_dims, M, K // self.block_size)
 
         return (
@@ -255,6 +294,23 @@ class NVFP4Tensor(TorchAOBaseTensor):
             if self.per_tensor_scale is None
             else self.per_tensor_scale * scale_e4m3.to(torch.float)
         )
+
+    def get_hp_scales(self) -> torch.Tensor:
+        """Get the scales of the NVFP4Tensor in float32.
+
+        Returns:
+            torch.Tensor: Scales of the NVFP4Tensor
+        """
+        scales = self._get_hp_scales_padded()
+        if self.orig_shape is not None:
+            is_transposed = self.qdata.stride(-2) < self.qdata.stride(-1)
+            orig_m, orig_k = (
+                (self.orig_shape[-1], self.orig_shape[-2])
+                if is_transposed
+                else (self.orig_shape[-2], self.orig_shape[-1])
+            )
+            scales = scales[..., :orig_m, : ceil_div(orig_k, self.block_size)]
+        return scales
 
     @classmethod
     def _same_metadata(cls, self: "NVFP4Tensor", src: "NVFP4Tensor") -> bool:
@@ -285,6 +341,7 @@ class NVFP4Tensor(TorchAOBaseTensor):
             and act_per_tensor_scale_equal
             and self.qdata.shape == src.qdata.shape
             and self.act_quant_kwargs == src.act_quant_kwargs
+            and self.orig_shape == src.orig_shape
         )
 
 
@@ -332,6 +389,7 @@ def nvfp4_to_copy(func, types, args, kwargs):
             tensor.is_swizzled_scales,
             tensor.use_triton_kernel,
             tensor.act_quant_kwargs,
+            tensor.orig_shape,
         )
         return res
 
@@ -366,6 +424,7 @@ def nvfp4_pin_memory(func, types, args, kwargs):
         tensor.is_swizzled_scales,
         tensor.use_triton_kernel,
         tensor.act_quant_kwargs,
+        tensor.orig_shape,
     )
 
 
@@ -384,6 +443,16 @@ def nvfp4_slice(func, types, args, kwargs):
 
     sliced_data, sliced_scale = _swizzle_aware_slice(x, dim, start, end, step)
 
+    new_orig_shape = None
+    if x.orig_shape is not None:
+        orig_m, orig_k = x.orig_shape[0], x.orig_shape[1]
+        if dim == 0:
+            s, e, _ = slice(start, end, step).indices(orig_m)
+            new_orig_shape = (e - s, orig_k)
+        else:
+            s, e, _ = slice(start, end, step).indices(orig_k)
+            new_orig_shape = (orig_m, e - s)
+
     # Create result tensor
     result = NVFP4Tensor(
         sliced_data,
@@ -395,6 +464,7 @@ def nvfp4_slice(func, types, args, kwargs):
         x.is_swizzled_scales,
         x.use_triton_kernel,
         x.act_quant_kwargs,
+        orig_shape=new_orig_shape,
     )
 
     return return_and_correct_aliasing(func, args, kwargs, result)
@@ -405,6 +475,9 @@ def nvfp4_t(func, types, args, kwargs):
     # For now, only transpose(input, 0, 1) is supported.
     old = args[0]
     _assert_no_per_expert_scale(old)
+    new_orig_shape = (
+        (old.orig_shape[1], old.orig_shape[0]) if old.orig_shape is not None else None
+    )
     new = NVFP4Tensor(
         old.qdata.t(),
         old.scale.t(),
@@ -415,6 +488,7 @@ def nvfp4_t(func, types, args, kwargs):
         old.is_swizzled_scales,
         old.use_triton_kernel,
         old.act_quant_kwargs,
+        orig_shape=new_orig_shape,
     )
     return new
 
@@ -427,6 +501,11 @@ def nvfp4_transpose(func, types, args, kwargs):
     assert (dim0, dim1) in valid_3d_dims, f"transpose unsupported for {dim0=} {dim1=}"
     new_qdata = func(old.qdata, dim0, dim1, **kwargs)
     new_scale = func(old.scale, dim0, dim1, **kwargs)
+    new_orig_shape = None
+    if old.orig_shape is not None:
+        shape_list = list(old.orig_shape)
+        shape_list[dim0], shape_list[dim1] = shape_list[dim1], shape_list[dim0]
+        new_orig_shape = tuple(shape_list)
     new = NVFP4Tensor(
         new_qdata,
         new_scale,
@@ -437,6 +516,7 @@ def nvfp4_transpose(func, types, args, kwargs):
         old.is_swizzled_scales,
         old.use_triton_kernel,
         old.act_quant_kwargs,
+        orig_shape=new_orig_shape,
     )
     return new
 
@@ -446,8 +526,21 @@ def nvfp4_view_op(func, types, args, kwargs):
     data = args[0].qdata
     _assert_no_per_expert_scale(args[0])
     new_size = args[1]
-    new_size = tensor_size_hp_to_fp4x2(new_size, data.is_contiguous())
-    new_data = func(data, new_size, *args[2:], **kwargs)
+    if args[0].orig_shape is not None:
+        assert data.is_contiguous(), "Only support contiguous data for padded view"
+        resolved_size = tuple(
+            torch.empty(args[0].orig_shape, device="meta").view(*new_size).shape
+        )
+        assert resolved_size[-1] == args[0].orig_shape[-1], (
+            f"Cannot reshape last dim of padded NVFP4Tensor from {args[0].orig_shape[-1]} to {resolved_size[-1]}"
+        )
+        new_q_size = (*resolved_size[:-1], data.shape[-1])
+        new_data = func(data, new_q_size, *args[2:], **kwargs)
+        new_orig_shape = resolved_size
+    else:
+        new_size = tensor_size_hp_to_fp4x2(new_size, data.is_contiguous())
+        new_data = func(data, new_size, *args[2:], **kwargs)
+        new_orig_shape = None
     return NVFP4Tensor(
         new_data,
         args[0].scale,
@@ -458,6 +551,7 @@ def nvfp4_view_op(func, types, args, kwargs):
         args[0].is_swizzled_scales,
         args[0].use_triton_kernel,
         args[0].act_quant_kwargs,
+        orig_shape=new_orig_shape,
     )
 
 
@@ -470,6 +564,7 @@ def nvfp4_select(func, types, args, kwargs):
         new_per_tensor_scale = old.per_tensor_scale[index].squeeze()
     else:
         new_per_tensor_scale = old.per_tensor_scale
+    new_orig_shape = old.orig_shape[1:] if old.orig_shape is not None else None
     new = old.__class__(
         old.qdata[index],
         old.scale[index],
@@ -480,6 +575,7 @@ def nvfp4_select(func, types, args, kwargs):
         old.is_swizzled_scales,
         old.use_triton_kernel,
         old.act_quant_kwargs,
+        orig_shape=new_orig_shape,
     )
     return return_and_correct_aliasing(func, args, kwargs, new)
 
@@ -501,20 +597,25 @@ def _addmm_nvfp4_dispatch(
     _assert_no_per_expert_scale(a)
     _assert_no_per_expert_scale(b)
 
-    M, K = a.shape[0], a.shape[1]
-    N = b.shape[1]
+    M_orig = a.shape[0]
+    N_orig = b.shape[1]
+    M_pad, K_pad_a = a.qdata.shape[0], a.qdata.shape[1] * 2
+    K_pad_b, N_pad = b.qdata.shape[0] * 2, b.qdata.shape[1]
+    assert K_pad_a == K_pad_b, (
+        f"Padded K mismatch between operands: {K_pad_a} vs {K_pad_b}"
+    )
 
     # Swizzle Dizzle
     if a.is_swizzled_scales:
         a_scale_blocked = a.scale  # Already swizzled
     else:
-        a_scale = a.scale.view(M, K // a.block_size)
+        a_scale = a.scale.view(M_pad, K_pad_a // a.block_size)
         a_scale_blocked = to_blocked(a_scale)
 
     if b.is_swizzled_scales:
         b_scale_blocked = b.scale.t()  # Already swizzled
     else:
-        b_scale = b.scale.t().view(N, K // b.block_size)
+        b_scale = b.scale.t().view(N_pad, K_pad_b // b.block_size)
         b_scale_blocked = to_blocked(b_scale)
 
     # Merge double quant scales into 1 scale for Scale_In^D
@@ -536,8 +637,9 @@ def _addmm_nvfp4_dispatch(
     #
     # (2) RuntimeError: Bias is not supported when out_dtype is set to Float32
     # This is not supported by _scaled_mm
+    is_output_padded = (M_pad != M_orig) or (N_pad != N_orig)
     should_add_bias_separately = (
-        scale_result is not None or a.orig_dtype == torch.float32
+        scale_result is not None or a.orig_dtype == torch.float32 or N_pad != N_orig
     ) and (bias is not None)
     # should_add_bias_separately = bias is not None
 
@@ -567,6 +669,9 @@ def _addmm_nvfp4_dispatch(
         out_dtype=a.orig_dtype,
         # scale_result=scale_result,  # Not supported yet
     )
+
+    if is_output_padded:
+        result = result[:M_orig, :N_orig]
 
     if scale_result is not None:
         result = result * scale_result.to(a.orig_dtype)
@@ -602,6 +707,8 @@ def nvfp4_linear(func, types, args, kwargs):
             # already NVFP4 (pre-quantized): use as-is, like nvfp4_mm
             input_tensor = input_tensor.view(-1, orig_shape[-1])
         else:
+            weight_k_pad = weight_tensor._padded_shape()[-1]
+            pad_k_to = 32 if weight_k_pad % 32 == 0 else k.block_size
             if k.use_dynamic_per_tensor_scale:
                 tensor_amax = torch.max(torch.abs(input_tensor))
                 per_tensor_scale = per_tensor_amax_to_scale(tensor_amax)
@@ -613,6 +720,7 @@ def nvfp4_linear(func, types, args, kwargs):
                 per_tensor_scale=per_tensor_scale,
                 is_swizzled_scales=k.is_swizzled_scales,
                 use_triton_kernel=k.use_triton_kernel,
+                pad_k_to=pad_k_to,
             )
         res = _addmm_nvfp4_dispatch(input_tensor, weight_tensor.t(), func, bias=bias)
         res = res.reshape(*orig_shape[:-1], res.shape[-1])
@@ -637,6 +745,8 @@ def nvfp4_mm(func, types, args, kwargs):
     else:
         if not isinstance(input_tensor, NVFP4Tensor):
             k = weight_tensor.act_quant_kwargs
+            weight_k_pad = weight_tensor._padded_shape()[-2]
+            pad_k_to = 32 if weight_k_pad % 32 == 0 else k.block_size
             if k.use_dynamic_per_tensor_scale:
                 tensor_amax = torch.max(torch.abs(input_tensor))
                 per_tensor_scale = per_tensor_amax_to_scale(tensor_amax)
@@ -648,6 +758,7 @@ def nvfp4_mm(func, types, args, kwargs):
                 per_tensor_scale=per_tensor_scale,
                 is_swizzled_scales=k.is_swizzled_scales,
                 use_triton_kernel=k.use_triton_kernel,
+                pad_k_to=pad_k_to,
             )
         return _addmm_nvfp4_dispatch(input_tensor, weight_tensor, func)
 
@@ -691,6 +802,8 @@ def nvfp4_addmm(func, types, args, kwargs):
         # TODO: refactor duplicate code
         if not isinstance(input_tensor, NVFP4Tensor):
             k = weight_tensor.act_quant_kwargs
+            weight_k_pad = weight_tensor._padded_shape()[-2]
+            pad_k_to = 32 if weight_k_pad % 32 == 0 else k.block_size
             if k.use_dynamic_per_tensor_scale:
                 tensor_amax = torch.max(torch.abs(input_tensor))
                 per_tensor_scale = per_tensor_amax_to_scale(tensor_amax)
@@ -702,6 +815,7 @@ def nvfp4_addmm(func, types, args, kwargs):
                 per_tensor_scale=per_tensor_scale,
                 is_swizzled_scales=k.is_swizzled_scales,
                 use_triton_kernel=k.use_triton_kernel,
+                pad_k_to=pad_k_to,
             )
         return _addmm_nvfp4_dispatch(input_tensor, weight_tensor, func, bias=bias)
 
