@@ -176,40 +176,76 @@ class WeightWithDynamicFloat8CastTensor(torch.Tensor):
     @classmethod
     def __torch_dispatch__(cls, func, types, args, kwargs=None):
         if func == torch.ops.aten.detach.default:
+            precomputed_scale = args[0]._precomputed_scale
             return WeightWithDynamicFloat8CastTensor(
-                args[0]._tensor, args[0]._linear_mm_config, args[0]._dtype
+                args[0]._tensor.detach(),
+                args[0]._linear_mm_config,
+                args[0]._dtype,
+                precomputed_scale.detach() if precomputed_scale is not None else None,
             )
         mm_config: Optional[LinearMMConfig] = None
         dtype: Optional[torch.dtype] = None
+        precomputed_scale: Optional[torch.Tensor] = None
+        input_count = 0
 
         def unwrap(t):
-            nonlocal mm_config
+            nonlocal mm_config, dtype, precomputed_scale, input_count
             if mm_config is None:
                 mm_config = t._linear_mm_config
             else:
                 assert t._linear_mm_config == mm_config
-            nonlocal dtype
             if dtype is None:
                 dtype = t._dtype
             else:
                 assert t._dtype == dtype
+            if input_count == 0:
+                precomputed_scale = t._precomputed_scale
+            input_count += 1
             return t._tensor
 
-        args, kwargs = pytree.tree_map_only(
+        unwrapped_args, unwrapped_kwargs = pytree.tree_map_only(
             WeightWithDynamicFloat8CastTensor, unwrap, (args, kwargs or {})
         )
-        out = func(*args, **kwargs)
+        out = func(*unwrapped_args, **unwrapped_kwargs)
         if func not in _ops_to_preserve_subclass:
             return out
+
+        out_scale: Optional[torch.Tensor] = None
+        if input_count == 1 and precomputed_scale is not None:
+            if func == torch.ops.aten.clone.default:
+                out_scale = precomputed_scale.clone()
+            elif func == torch.ops.aten.view.default:
+                out_scale = precomputed_scale.view(precomputed_scale.shape)
+            elif func == torch.ops.aten._to_copy.default:
+                target_dtype = unwrapped_kwargs.get("dtype")
+                if target_dtype is None or target_dtype == unwrapped_args[0].dtype:
+                    scale_kwargs = {
+                        k: unwrapped_kwargs[k]
+                        for k in ("device", "pin_memory", "non_blocking")
+                        if k in unwrapped_kwargs
+                    }
+                    out_scale = torch.ops.aten._to_copy.default(
+                        precomputed_scale, **scale_kwargs
+                    )
+            elif func == torch.ops.aten._pin_memory.default:
+                out_scale = (
+                    torch.ops.aten._pin_memory.default(
+                        precomputed_scale, *unwrapped_args[1:], **unwrapped_kwargs
+                    )
+                    if precomputed_scale.device.type == "cpu"
+                    else precomputed_scale
+                )
+
         return pytree.tree_map_only(
             torch.Tensor,
-            lambda x: WeightWithDynamicFloat8CastTensor(x, mm_config, dtype),
+            lambda x: WeightWithDynamicFloat8CastTensor(x, mm_config, dtype, out_scale),
             out,
         )
 
     def __tensor_flatten__(self):
         tensors = ["_tensor"]
-        if self._precomputed_scale:
+        precomputed_scale = self._precomputed_scale
+        if precomputed_scale is not None:
             tensors.append("_precomputed_scale")
         return tensors, {"mm_config": self._linear_mm_config, "dtype": self._dtype}
 
@@ -219,7 +255,7 @@ class WeightWithDynamicFloat8CastTensor(torch.Tensor):
             inner_tensors["_tensor"],
             flatten_spec["mm_config"],
             flatten_spec["dtype"],
-            getattr(inner_tensors, "_precomputed_scale", None),
+            inner_tensors.get("_precomputed_scale", None),
         )
 
     def __repr__(self):
