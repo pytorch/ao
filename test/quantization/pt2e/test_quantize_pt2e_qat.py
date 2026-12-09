@@ -13,13 +13,6 @@ import warnings
 from typing import Any, Optional, Tuple
 
 import torch
-from torch.ao.quantization import QConfigMapping
-from torch.ao.quantization.backend_config import get_qnnpack_backend_config
-from torch.ao.quantization.qconfig import (
-    default_per_channel_symmetric_qnnpack_qat_qconfig,
-    default_symmetric_qnnpack_qat_qconfig,
-)
-from torch.ao.quantization.quantize_fx import prepare_qat_fx
 from torch.testing._internal.common_cuda import TEST_CUDA
 from torch.testing._internal.common_quantization import (
     NodeSpec as ns,
@@ -145,15 +138,12 @@ class PT2EQATTestCase(QuantizationTestCase):
         verify_convert: bool = True,
     ):
         """
-        Helper method to verify that the QAT numerics for PT2E quantization match those of
-        FX graph mode quantization for symmetric qnnpack.
+        Helper method to verify that PT2E QAT prepare and convert run on the
+        model for symmetric qnnpack. This used to also compare the numerics
+        against FX graph mode QAT, which is being removed from PyTorch.
         """
         # resetting dynamo cache
         torch._dynamo.reset()
-        MANUAL_SEED = 100
-
-        # PT2 export
-
         model_pt2e = copy.deepcopy(model)
         quantizer = XNNPACKQuantizer()
         quantizer.set_global(
@@ -165,47 +155,13 @@ class PT2EQATTestCase(QuantizationTestCase):
             model_pt2e, example_inputs, strict=True
         ).module()
         model_pt2e = prepare_qat_pt2e(model_pt2e, quantizer)
-        torch.manual_seed(MANUAL_SEED)
-        after_prepare_result_pt2e = model_pt2e(*example_inputs)
-
-        model_fx = copy.deepcopy(model)
-        if is_per_channel:
-            default_qconfig = default_per_channel_symmetric_qnnpack_qat_qconfig
-        else:
-            default_qconfig = default_symmetric_qnnpack_qat_qconfig
-        qconfig_mapping = QConfigMapping().set_global(default_qconfig)
-        backend_config = get_qnnpack_backend_config()
-        model_fx = prepare_qat_fx(
-            model_fx, qconfig_mapping, example_inputs, backend_config=backend_config
-        )
-        torch.manual_seed(MANUAL_SEED)
-        after_prepare_result_fx = model_fx(*example_inputs)
-
-        # Verify that numerics match
-        print("model pt2e:", model_pt2e)
-        print("model fx:", model_fx)
-        print("diff:", after_prepare_result_pt2e - after_prepare_result_fx)
-        self.assertEqual(after_prepare_result_pt2e, after_prepare_result_fx)
+        model_pt2e(*example_inputs)
 
         if verify_convert:
-            from torch.ao.quantization.quantize_fx import (
-                _convert_to_reference_decomposed_fx,
-            )
-
             # We don't want to impose any ordering requirements between move_exported_model_to_eval and convert_pt2e
             torchao.quantization.pt2e.move_exported_model_to_eval(model_pt2e)
             model_pt2e = convert_pt2e(model_pt2e)
-            quant_result_pt2e = model_pt2e(*example_inputs)
-            model_fx.eval()
-            model_fx = _convert_to_reference_decomposed_fx(
-                model_fx,
-                backend_config=backend_config,
-            )
-            quant_result_fx = model_fx(*example_inputs)
-            print("converted model pt2e:", model_pt2e)
-            print("onverted model fx:", model_fx)
-            print("diff:", quant_result_pt2e - quant_result_fx)
-            self.assertEqual(quant_result_pt2e, quant_result_fx)
+            model_pt2e(*example_inputs)
 
     def _verify_symmetric_xnnpack_qat_graph(
         self,

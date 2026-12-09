@@ -21,9 +21,6 @@ from typing import Any, Callable, Optional, TypeVar, Union, cast
 
 import torch
 import torch.nn.functional as F
-
-# Makes sure that quantized_decomposed ops are registered
-from torch.ao.quantization.fx._decomposed import quantized_decomposed_lib  # noqa: F401
 from torch.export.unflatten import _assign_attr, _AttrKind
 from torch.fx import Graph, GraphModule, Node
 from torch.nn.utils.fusion import fuse_conv_bn_weights, fuse_linear_bn_weights
@@ -41,6 +38,7 @@ except ImportError:
         return LeafSpec()
 
 
+import torchao.quantization._quantized_decomposed  # noqa: F401
 from torchao.utils import _assert_and_get_unique_device
 
 __all__ = [

@@ -7,13 +7,6 @@ import re
 import unittest
 
 import torch
-
-# NOTE: we can copy paste these here if we decide to deprecate them in torch.ao
-from torch.ao.quantization.observer import (
-    HistogramObserver,
-    MinMaxObserver,
-    PerChannelMinMaxObserver,
-)
 from torch.testing._internal import common_utils
 from torch.testing._internal.common_utils import TestCase
 
@@ -24,6 +17,11 @@ from torchao.quantization.observer import (
     AffineQuantizedMSEObserver,
 )
 from torchao.quantization.pt2e import observer as pt2e_observer
+from torchao.quantization.pt2e.observer import (
+    HistogramObserver,
+    MinMaxObserver,
+    PerChannelMinMaxObserver,
+)
 from torchao.quantization.quant_primitives import MappingType
 
 
