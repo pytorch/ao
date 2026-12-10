@@ -520,6 +520,33 @@ class TestQuantPrimitives(unittest.TestCase):
         self.assertTrue(torch.equal(quantized, quantized_ref))
         self.assertTrue(torch.equal(dequantized, dequantized_ref))
 
+    def test_quantize_dequantize_tensor_asym_uint16(self):
+        input = torch.randn(10, 10)
+        block_size = (10, 10)
+        scale, zero_point = choose_qparams_affine(
+            input,
+            MappingType.ASYMMETRIC,
+            block_size,
+            torch.uint16,
+            eps=torch.finfo(torch.float32).eps,
+        )
+        quantized = quantize_affine(input, block_size, scale, zero_point, torch.uint16)
+        dequantized = dequantize_affine(
+            quantized, block_size, scale, zero_point, torch.uint16
+        )
+
+        quantized_ref = torch.ops.quantized_decomposed.quantize_per_tensor(
+            input, scale, zero_point, 0, 2**16 - 1, torch.uint16
+        )
+        dequantized_ref = torch.ops.quantized_decomposed.dequantize_per_tensor(
+            quantized_ref, scale, zero_point, 0, 2**16 - 1, torch.uint16
+        )
+        self.assertEqual(quantized.dtype, torch.uint16)
+        self.assertTrue(
+            torch.equal(quantized.to(torch.int32), quantized_ref.to(torch.int32))
+        )
+        self.assertTrue(torch.equal(dequantized, dequantized_ref))
+
     @unittest.skipIf(is_fbcode(), "broken in fbcode")
     def test_quantize_dequantize_channel_asym_4d(self):
         input = torch.randn(3, 3, 10, 10)
