@@ -6,6 +6,7 @@
 
 import contextlib
 import copy
+import warnings
 
 import torch
 from torch.testing._internal.common_utils import TestCase
@@ -38,10 +39,20 @@ class PT2EQuantizationTestCase(QuantizationTestCase):
         quantizer,
         expected_node_occurrence,
         expected_node_list=None,
+        check_against_fx_quant=False,
+        fx_qconfig_mapping=None,
         export_with_dynamic_shape=False,
         is_qat=False,
         is_debug_mode=False,
+        training_ir_node_occurrence=None,
     ):
+        # fx_qconfig_mapping and training_ir_node_occurrence are unused; kept so
+        # that callers passing arguments positionally keep working.
+        if check_against_fx_quant:
+            warnings.warn(
+                "check_against_fx_quant is ignored: the comparison against FX graph "
+                "mode quantization was removed along with torch.ao.quantization"
+            )
         # resetting dynamo cache
         torch._dynamo.reset()
         m_eager = model.eval()
