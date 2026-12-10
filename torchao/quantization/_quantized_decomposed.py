@@ -4,10 +4,11 @@
 # This source code is licensed under the BSD 3-Clause license found in the
 # LICENSE file in the root directory of this source tree.
 
-# Import this module for its side effect: making sure the
-# torch.ops.quantized_decomposed.* ops are registered. Do not depend on the
-# Python module that defines them, it is moving out of torch.ao.
+# Import this module for its side effect: registering the
+# torch.ops.quantized_decomposed.* ops. Their Python home is moving from
+# torch.ao.quantization.fx._decomposed to torch._quantized_decomposed
+# (pytorch/pytorch#208928).
 try:
-    import torch.ao.quantization.fx._decomposed  # noqa: F401  registers quantized_decomposed ops on older torch
+    import torch._quantized_decomposed  # noqa: F401
 except ImportError:
-    pass  # newer torch registers them itself
+    import torch.ao.quantization.fx._decomposed  # noqa: F401
