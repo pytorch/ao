@@ -144,20 +144,10 @@ class PT2EQATTestCase(QuantizationTestCase):
         max_output_steps: Optional[int] = 1,
     ):
         """
-        Helper method to verify that the model converted by convert_pt2e
-        matches the QAT-prepared model in eval mode for symmetric qnnpack, up
-        to `max_output_steps` quantization steps of the model output:
-
-        * 0: without conv-bn folding both compute the same ops, so they must
-          match exactly.
-        * 1: folding a conv-bn into the conv changes float rounding, which can
-          flip the output quantization by one step when the folded conv feeds
-          the output quantizer (assuming the folded weight rounds to the same
-          integers, i.e. no weight sits within float error of a rounding
-          boundary).
-        * None: with several folded layers, a flip at an intermediate quantizer
-          propagates through the rest of the model, so there is no useful
-          bound and only prepare and convert are run.
+        Helper method to verify that the model converted by convert_pt2e matches
+        the QAT-prepared model in eval mode for symmetric qnnpack, within
+        `max_output_steps` quantization steps of the output: 0 without conv-bn
+        folding, 1 for a single folded conv-bn, None (no check) for several.
         """
         # resetting dynamo cache
         torch._dynamo.reset()
@@ -178,12 +168,9 @@ class PT2EQATTestCase(QuantizationTestCase):
             # We don't want to impose any ordering requirements between move_exported_model_to_eval and convert_pt2e
             torchao.quantization.pt2e.move_exported_model_to_eval(model_pt2e)
 
-            # Reference: the prepared model with the qparams convert_pt2e uses,
-            # i.e. each observer's calculate_qparams(). In the prepared model,
-            # FusedMovingAvgObsFakeQuantize recomputes its qparams from the
-            # running min/max on every forward with its own formula, which
-            # differs for restricted ranges such as the [-127, 127] weights here
-            # (scale amax / 127 * 255 / 254 instead of amax / 127).
+            # Reference: the prepared model using the qparams convert_pt2e uses.
+            # FusedMovingAvgObsFakeQuantize recomputes its own on every forward,
+            # with a different formula for the [-127, 127] weights.
             ref_model = copy.deepcopy(model_pt2e)
             ref_model.apply(torchao.quantization.pt2e.disable_observer)
             for m in ref_model.modules():
