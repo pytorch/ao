@@ -181,13 +181,21 @@ __global__ void mx_blocked_layout_2d_M_groups_kernel(
     const int tid = threadIdx.x;
     const bool is_master_thread = tid == 0;
     constexpr int THREADS_PER_ROW = CHUNK_WIDTH / BYTES_PER_THREAD;
-    const int row_idx = tid / THREADS_PER_ROW;
+    const int row_lin = tid / THREADS_PER_ROW;
     const int col_idx = tid % THREADS_PER_ROW;
+    // Remap row_idx bijectively in [0, 128) so each warp spans all four r_div_32 bank offsets
+    // while each 8-lane uint4 read phase stays bank-conflict-free.
+    constexpr int R_PHASE = 8 / THREADS_PER_ROW;
+    const int row_idx = (((row_lin / R_PHASE) & 3) << 5) | (((row_lin / (4 * R_PHASE)) * R_PHASE) + (row_lin % R_PHASE));
 
+    // Inter-group padding (16B-aligned) between 4-SF-tile column groups preserves contiguous
+    // 512B 1D TMA stores while shifting column groups to disjoint shared-memory banks.
+    constexpr int SF_GROUP_PAD_BYTES = (THREADS_PER_ROW == 1) ? 0 : (128 / THREADS_PER_ROW);
     constexpr int CHUNK_SIZE_BYTES = SF_ROWS * CHUNK_WIDTH;
+    constexpr int SMEM_BUF_BYTES = ((CHUNK_SIZE_BYTES + (THREADS_PER_ROW - 1) * SF_GROUP_PAD_BYTES + 127) / 128) * 128;
 
     __shared__ int smem_group_data[64]; // Max 32 groups: [0..31] = superblocks per group, [32..63] = cumsum
-    __shared__ __align__(128) uint8_t smem_buffers[NUM_BUFFERS][CHUNK_SIZE_BYTES];
+    __shared__ __align__(128) uint8_t smem_buffers[NUM_BUFFERS][SMEM_BUF_BYTES];
 
     // Find which group this superblock belongs to and compute offsets
     int group_idx;
@@ -318,7 +326,7 @@ __global__ void mx_blocked_layout_2d_M_groups_kernel(
                 const int sf_tile_idx = first_sf_tile_idx + i;
                 const uint32_t data = reinterpret_cast<const uint32_t*>(&row_data)[i];
                 *reinterpret_cast<uint32_t*>(
-                    &smem_buffers[buf_idx][blocked_layout_row_offset + sf_tile_idx * output_stride_per_sf_tile]
+                    &smem_buffers[buf_idx][blocked_layout_row_offset + sf_tile_idx * output_stride_per_sf_tile + (sf_tile_idx >> 2) * SF_GROUP_PAD_BYTES]
                 ) = data;
             }
         }
@@ -352,7 +360,7 @@ __global__ void mx_blocked_layout_2d_M_groups_kernel(
 
                 uint64_t* dst_gmem = reinterpret_cast<uint64_t*>(
                     output_scales + linear_sf_tile_idx * SF_TILE_SIZE_BYTES);
-                const uint32_t smem_sf_tile_offset = tile * SF_TILE_SIZE_BYTES;
+                const uint32_t smem_sf_tile_offset = tile * SF_TILE_SIZE_BYTES + (tile >> 2) * SF_GROUP_PAD_BYTES;
 
                 ptx::cp_async_bulk_tensor_1d_shared_to_global(
                     dst_gmem,
