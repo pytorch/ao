@@ -2919,6 +2919,7 @@ class TestQuantizePT2E(PT2EQuantizationTestCase):
         # Assert that batch norm op is now in eval mode
         bn_node = self._get_node(m, bn_eval_op)
         self.assertTrue(bn_node is not None)
+        self.assertFalse(bn_node.args[5])
 
         # Move to train
         torchao.quantization.pt2e.move_exported_model_to_train(m)
@@ -2927,6 +2928,54 @@ class TestQuantizePT2E(PT2EQuantizationTestCase):
         bn_node = self._get_node(m, bn_train_op)
         self.assertTrue(bn_node is not None)
         self.assertTrue(bn_node.args[5])
+
+    @parametrize("device", DEVICE_LIST)
+    def test_move_exported_model_bn_preserves_momentum_and_eps(self, device):
+        """
+        Test that switching batch_norm between train and eval preserves custom
+        momentum and eps values and matches eager outputs.
+        """
+
+        class M(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.bn = torch.nn.BatchNorm2d(3, eps=1e-3, momentum=0.3)
+                self.bn.running_var = torch.full((3,), 1e-4)
+
+            def forward(self, x):
+                return self.bn(x)
+
+        if TEST_CUDA or TEST_HPU or TEST_XPU:
+            eager = M().train().to(device)
+            example_inputs = (torch.randn((1, 3, 3, 3), device=device),)
+        else:
+            eager = M().train()
+            example_inputs = (torch.randn(1, 3, 3, 3),)
+
+        bn_train_op, bn_eval_op = self._get_bn_train_eval_ops()
+        m = torch.export.export(eager, example_inputs, strict=True).module()
+
+        # Train -> eval: verify custom eps is preserved across a real mode flip
+        torchao.quantization.pt2e.move_exported_model_to_eval(m)
+        bn_node = self._get_node(m, bn_eval_op)
+        self.assertFalse(bn_node.args[5])
+        self.assertEqual(bn_node.args[6], 0.3)
+        self.assertEqual(bn_node.args[7], 1e-3)
+        eager.eval()
+        with torch.no_grad():
+            self.assertEqual(m(*example_inputs), eager(*example_inputs))
+
+        # Eval -> train: verify custom momentum updates running_mean
+        torchao.quantization.pt2e.move_exported_model_to_train(m)
+        bn_node = self._get_node(m, bn_train_op)
+        self.assertTrue(bn_node.args[5])
+        self.assertEqual(bn_node.args[6], 0.3)
+        self.assertEqual(bn_node.args[7], 1e-3)
+        eager.train()
+        with torch.no_grad():
+            m(*example_inputs)
+            eager(*example_inputs)
+        self.assertEqual(m.state_dict()["bn.running_mean"], eager.bn.running_mean)
 
     def test_disallow_eval_train(self):
         m = TestHelperModules.ConvWithBNRelu(relu=True)
