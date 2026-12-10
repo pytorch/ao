@@ -18,13 +18,6 @@ import torch
 from torch import Tensor
 from torch.fx import Node, symbolic_trace
 from torch.testing import FileCheck
-from torch.testing._internal.common_quantization import (
-    NodeSpec as ns,
-)
-from torch.testing._internal.common_quantization import (
-    TestHelperModules,
-    skipIfNoQNNPACK,
-)
 from torch.testing._internal.common_utils import (
     TEST_CUDA,
     TEST_XPU,
@@ -60,6 +53,13 @@ from torchao.quantization.pt2e.quantizer.embedding_quantizer import (  # noqa: F
 )
 from torchao.quantization.utils import compute_error
 from torchao.testing.model_architectures import ConvWithSharedWeightInExportedModel
+from torchao.testing.pt2e._common_quantization import (
+    NodeSpec as ns,
+)
+from torchao.testing.pt2e._common_quantization import (
+    TestHelperModules,
+    skipIfNoQNNPACK,
+)
 from torchao.testing.pt2e._xnnpack_quantizer import (
     XNNPACKQuantizer,
     get_symmetric_quantization_config,

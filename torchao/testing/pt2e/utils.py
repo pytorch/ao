@@ -8,10 +8,6 @@ import contextlib
 import copy
 
 import torch
-from torch.testing._internal.common_quantization import (
-    NodeSpec,
-    QuantizationTestCase,
-)
 from torch.testing._internal.common_utils import TestCase
 from torch.testing._internal.inductor_utils import clone_preserve_strides_offset
 
@@ -23,6 +19,10 @@ from torchao.quantization.pt2e.quantize_pt2e import (
     convert_pt2e,
     prepare_pt2e,
     prepare_qat_pt2e,
+)
+from torchao.testing.pt2e._common_quantization import (
+    NodeSpec,
+    QuantizationTestCase,
 )
 
 
