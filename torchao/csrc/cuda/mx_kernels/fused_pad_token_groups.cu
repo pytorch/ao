@@ -30,11 +30,12 @@ __device__ __forceinline__ int find_group_id(
     return group_id;
 }
 
-__global__ void fused_pad_token_groups_kernel(
-    const __nv_bfloat16* __restrict__ input,
+template <typename T, bool Pad>
+__global__ void fused_copy_token_groups_kernel(
+    const T* __restrict__ input,
     const int32_t* __restrict__ group_end_offsets,
     const int32_t* __restrict__ padded_group_start_offsets,
-    __nv_bfloat16* __restrict__ output,
+    T* __restrict__ output,
     int num_tokens,
     int dim,
     int num_groups
@@ -48,7 +49,7 @@ __global__ void fused_pad_token_groups_kernel(
     if (global_row_idx >= num_tokens) return;
 
     // one thread finds which group this row belongs to, then broadcasts to other lanes via warp shuffle
-    int group_id;
+    int group_id = 0;
     if (lane_id == 0) {
         group_id = find_group_id(global_row_idx, group_end_offsets, num_groups);
     }
@@ -57,75 +58,25 @@ __global__ void fused_pad_token_groups_kernel(
     int group_start = (group_id > 0) ? group_end_offsets[group_id - 1] : 0;
     int padded_start = padded_group_start_offsets[group_id];
     int offset_in_group = global_row_idx - group_start;
-    int output_row = padded_start + offset_in_group;
+    const int padded_row = padded_start + offset_in_group;
+    const int input_row = Pad ? global_row_idx : padded_row;
+    const int output_row = Pad ? padded_row : global_row_idx;
 
-    const __nv_bfloat16* row_in = input + global_row_idx * dim;
-    __nv_bfloat16* row_out = output + output_row * dim;
+    const T* row_in = input + static_cast<int64_t>(input_row) * dim;
+    T* row_out = output + static_cast<int64_t>(output_row) * dim;
 
-    // vectorized copy for all complete float4 chunks (8 bf16 elements each)
-    int num_vecs = dim / 8;
-    if (num_vecs > 0) {
-        const float4* in_vec = reinterpret_cast<const float4*>(row_in);
-        float4* out_vec = reinterpret_cast<float4*>(row_out);
-
-        for (int i = lane_id; i < num_vecs; i += 32) {
-            out_vec[i] = in_vec[i];
-        }
+    // Both row addresses must be aligned, including for contiguous offset views.
+    constexpr int ELEMS_PER_VEC = sizeof(float4) / sizeof(T);
+    const auto addresses =
+        reinterpret_cast<uintptr_t>(row_in) | reinterpret_cast<uintptr_t>(row_out);
+    const int num_vecs = addresses % alignof(float4) == 0 ? dim / ELEMS_PER_VEC : 0;
+    const auto* in_vec = reinterpret_cast<const float4*>(row_in);
+    auto* out_vec = reinterpret_cast<float4*>(row_out);
+    for (int i = lane_id; i < num_vecs; i += WARP_SIZE) {
+        out_vec[i] = in_vec[i];
     }
 
-    // scalar copy for remaining elems
-    int elems_covered = num_vecs * 8;
-    for (int i = elems_covered + lane_id; i < dim; i += 32) {
-        row_out[i] = row_in[i];
-    }
-}
-
-__global__ void fused_unpad_token_groups_kernel(
-    const __nv_bfloat16* __restrict__ input,
-    const int32_t* __restrict__ group_end_offsets,
-    const int32_t* __restrict__ padded_group_start_offsets,
-    __nv_bfloat16* __restrict__ output,
-    int num_tokens,
-    int dim,
-    int num_groups
-) {
-    constexpr int WARP_SIZE = 32;
-    const int lane_id = threadIdx.x % WARP_SIZE;
-    const int warp_id_in_block = threadIdx.x / WARP_SIZE;
-    const int warps_per_block = blockDim.x / WARP_SIZE; // each warp handles 1 row
-    const int global_row_idx = blockIdx.x * warps_per_block + warp_id_in_block;
-
-    if (global_row_idx >= num_tokens) return;
-
-    // one thread finds which group this row belongs to, then broadcasts to other lanes via warp shuffle
-    int group_id;
-    if (lane_id == 0) {
-        group_id = find_group_id(global_row_idx, group_end_offsets, num_groups);
-    }
-    group_id = __shfl_sync(0xffffffff, group_id, 0);
-
-    int group_start = (group_id > 0) ? group_end_offsets[group_id - 1] : 0;
-    int padded_start = padded_group_start_offsets[group_id];
-    int offset_in_group = global_row_idx - group_start;
-    int input_row = padded_start + offset_in_group;
-
-    const __nv_bfloat16* row_in = input + input_row * dim;
-    __nv_bfloat16* row_out = output + global_row_idx * dim;
-
-    // vectorized copy for all complete float4 chunks (8 bf16 elements each)
-    int num_vecs = dim / 8;
-    if (num_vecs > 0) {
-        const float4* in_vec = reinterpret_cast<const float4*>(row_in);
-        float4* out_vec = reinterpret_cast<float4*>(row_out);
-
-        for (int i = lane_id; i < num_vecs; i += 32) {
-            out_vec[i] = in_vec[i];
-        }
-    }
-
-    // scalar copy for remaining elems
-    int elems_covered = num_vecs * 8;
-    for (int i = elems_covered + lane_id; i < dim; i += 32) {
+    for (int i = num_vecs * ELEMS_PER_VEC + lane_id; i < dim; i += WARP_SIZE) {
         row_out[i] = row_in[i];
     }
 }
@@ -176,6 +127,53 @@ void launch_compute_padded_offsets_cuda(
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <bool Pad>
+static void launch_fused_copy_token_groups_cuda(
+    const void* input_ptr,
+    const int32_t* group_end_offsets_ptr,
+    const int32_t* padded_group_start_offsets_ptr,
+    void* output_ptr,
+    int num_tokens,
+    int dim,
+    int num_groups,
+    int dtype_size,
+    cudaStream_t stream
+) {
+    if (num_tokens == 0 || dim == 0) return;
+
+    const int WARPS_PER_BLOCK = 8;
+    const int THREADS_PER_WARP = 32;
+    const int THREADS_PER_BLOCK = WARPS_PER_BLOCK * THREADS_PER_WARP;  // 256 threads
+
+    const int num_blocks = ceil_div(num_tokens, WARPS_PER_BLOCK);
+
+    if (dtype_size == sizeof(__nv_bfloat16)) {
+        fused_copy_token_groups_kernel<__nv_bfloat16, Pad>
+            <<<num_blocks, THREADS_PER_BLOCK, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(input_ptr),
+                group_end_offsets_ptr,
+                padded_group_start_offsets_ptr,
+                static_cast<__nv_bfloat16*>(output_ptr),
+                num_tokens,
+                dim,
+                num_groups
+            );
+    } else {
+        fused_copy_token_groups_kernel<float, Pad>
+            <<<num_blocks, THREADS_PER_BLOCK, 0, stream>>>(
+                static_cast<const float*>(input_ptr),
+                group_end_offsets_ptr,
+                padded_group_start_offsets_ptr,
+                static_cast<float*>(output_ptr),
+                num_tokens,
+                dim,
+                num_groups
+            );
+    }
+
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void launch_fused_pad_token_groups_cuda(
     const void* input_ptr,
     const int32_t* group_end_offsets_ptr,
@@ -185,26 +183,12 @@ void launch_fused_pad_token_groups_cuda(
     int dim,
     int num_groups,
     int dtype_size,
-    int dtype_enum,
     cudaStream_t stream
 ) {
-    const int WARPS_PER_BLOCK = 8;
-    const int THREADS_PER_WARP = 32;
-    const int THREADS_PER_BLOCK = WARPS_PER_BLOCK * THREADS_PER_WARP;  // 256 threads
-
-    const int num_blocks = ceil_div(num_tokens, WARPS_PER_BLOCK);
-
-    fused_pad_token_groups_kernel<<<num_blocks, THREADS_PER_BLOCK, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(input_ptr),
-        group_end_offsets_ptr,
-        padded_group_start_offsets_ptr,
-        reinterpret_cast<__nv_bfloat16*>(output_ptr),
-        num_tokens,
-        dim,
-        num_groups
+    launch_fused_copy_token_groups_cuda<true>(
+        input_ptr, group_end_offsets_ptr, padded_group_start_offsets_ptr,
+        output_ptr, num_tokens, dim, num_groups, dtype_size, stream
     );
-
-    CUDA_CHECK(cudaGetLastError());
 }
 
 void launch_fused_unpad_token_groups_cuda(
@@ -216,26 +200,12 @@ void launch_fused_unpad_token_groups_cuda(
     int dim,
     int num_groups,
     int dtype_size,
-    int dtype_enum,
     cudaStream_t stream
 ) {
-    const int WARPS_PER_BLOCK = 8;
-    const int THREADS_PER_WARP = 32;
-    const int THREADS_PER_BLOCK = WARPS_PER_BLOCK * THREADS_PER_WARP;  // 256 threads
-
-    const int num_blocks = ceil_div(num_tokens, WARPS_PER_BLOCK);
-
-    fused_unpad_token_groups_kernel<<<num_blocks, THREADS_PER_BLOCK, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(input_ptr),
-        group_end_offsets_ptr,
-        padded_group_start_offsets_ptr,
-        reinterpret_cast<__nv_bfloat16*>(output_ptr),
-        num_tokens,
-        dim,
-        num_groups
+    launch_fused_copy_token_groups_cuda<false>(
+        input_ptr, group_end_offsets_ptr, padded_group_start_offsets_ptr,
+        output_ptr, num_tokens, dim, num_groups, dtype_size, stream
     );
-
-    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace mxfp8
