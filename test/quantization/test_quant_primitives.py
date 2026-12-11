@@ -824,6 +824,32 @@ class TestQuantPrimitives(unittest.TestCase):
         torch.testing.assert_close(dequantized, fake_quantized)
         torch.testing.assert_close(expected_mask, mask)
 
+        # Default quant_min/quant_max (None) and outlier mask verification
+        outlier_input = torch.tensor([[-200.0, -128.0, 0.0, 127.0, 200.0]])
+        unit_scale = torch.tensor([1.0])
+        zero_zp = torch.tensor([0], dtype=torch.int32)
+        dq_default, mask_default = _fake_quantize_affine_cachemask(
+            outlier_input, (1, 5), unit_scale, zero_zp, torch.int8
+        )
+        torch.testing.assert_close(
+            dq_default, torch.tensor([[-128.0, -128.0, 0.0, 127.0, 127.0]])
+        )
+        torch.testing.assert_close(
+            mask_default, torch.tensor([[False, True, True, True, False]])
+        )
+
+        with self.assertRaisesRegex(
+            ValueError, "zero_point should be None when zero_point_domain is NONE"
+        ):
+            _fake_quantize_affine_cachemask(
+                outlier_input,
+                (1, 5),
+                unit_scale,
+                zero_zp,
+                torch.int8,
+                zero_point_domain=ZeroPointDomain.NONE,
+            )
+
     def test_clamp_ste(self):
         # Fake quantization clamps rounded values against integer bounds, so
         # every saturated element sits exactly on quant_min/quant_max. The STE
