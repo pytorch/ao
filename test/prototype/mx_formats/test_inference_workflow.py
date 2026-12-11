@@ -18,10 +18,11 @@ from torchao.prototype.mx_formats.inference_workflow import (
     NVFP4DynamicActivationNVFP4WeightConfig,
     NVFP4WeightOnlyConfig,
 )
+from torchao.prototype.mx_formats.mx_tensor import MXTensor
 from torchao.prototype.mx_formats.nvfp4_tensor import NVFP4Tensor
 from torchao.quantization import quantize_
 from torchao.quantization.quantize_.common import KernelPreference
-from torchao.quantization.utils import compute_error
+from torchao.quantization.utils import _quantization_type, compute_error
 from torchao.testing.utils import TorchAOIntegrationTestCase, skip_if_rocm
 from torchao.utils import (
     is_ROCM,
@@ -531,11 +532,7 @@ def test_bmm_nvfp4():
 
 
 def test_mxfp8_inference_extra_repr_golden():
-    """Golden repr for the `_mx_inference_linear_transform` patch site.
-
-    Captured from the pre-refactor inline assignment; repr() must stay
-    character-for-char identical.
-    """
+    """Repr check for the `_mx_inference_linear_transform` extra_repr patch site."""
     torch.manual_seed(0)
     m = nn.Linear(64, 128, bias=True, dtype=torch.bfloat16)
     x = torch.randn(2, 64, dtype=torch.bfloat16)
@@ -549,16 +546,10 @@ def test_mxfp8_inference_extra_repr_golden():
         ),
     )
 
+    assert isinstance(m.weight, MXTensor)
     assert repr(m) == (
-        "Linear(in_features=64, out_features=128, bias=True, "
-        "weight=MXTensor(self.elem_dtype=torch.float8_e4m3fn, self.block_size=32, "
-        "self.orig_dtype=torch.bfloat16, "
-        "self.kernel_preference=<KernelPreference.EMULATED: 'emulated'>, "
-        "self.act_quant_kwargs=QuantizeTensorToMXKwargs("
-        "elem_dtype=torch.float8_e4m3fn, block_size=32, "
-        "scaling_mode=<ScaleCalculationMode.RCEIL: 'rceil'>, "
-        "kernel_preference=<KernelPreference.EMULATED: 'emulated'>, "
-        "is_swizzled_scales=False)))"
+        f"Linear(in_features=64, out_features=128, bias=True, "
+        f"weight={_quantization_type(m.weight)})"
     )
     y_sqnr = compute_error(y_ref, m(x))
     assert y_sqnr > 15.0

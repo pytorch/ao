@@ -10,9 +10,7 @@ to prototype.
 """
 
 import logging
-import types
 from dataclasses import dataclass
-from functools import partial
 from typing import Optional
 
 import torch
@@ -122,13 +120,11 @@ def _uintx_weight_only_transform(
         parameter_name,
         torch.nn.Parameter(quantized_weight, requires_grad=False),
     )
-    module.extra_repr = types.MethodType(
-        partial(
-            _module_extra_repr,
-            original_extra_repr=module.extra_repr,
-            parameter_name=parameter_name,
-        ),
+    _patch_extra_repr(
         module,
+        _module_extra_repr,
+        original_extra_repr=module.extra_repr,
+        parameter_name=parameter_name,
     )
     return module
 
@@ -209,13 +205,11 @@ def _int8_dynamic_activation_uintx_weight_transform(
         parameter_name,
         torch.nn.Parameter(quantized_weight, requires_grad=False),
     )
-    module.extra_repr = types.MethodType(
-        partial(
-            _module_extra_repr,
-            original_extra_repr=module.extra_repr,
-            parameter_name=parameter_name,
-        ),
+    _patch_extra_repr(
         module,
+        _module_extra_repr,
+        original_extra_repr=module.extra_repr,
+        parameter_name=parameter_name,
     )
     return module
 

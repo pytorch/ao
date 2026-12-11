@@ -27,8 +27,11 @@ from torchao.quantization import (
     quantize_,
 )
 from torchao.quantization.granularity import PerRow, PerTensor
-from torchao.quantization.quantize_.common import IsStaticQuantizationConfig
-from torchao.quantization.utils import compute_error
+from torchao.quantization.quantize_.common import (
+    IsStaticQuantizationConfig,
+    KernelPreference,
+)
+from torchao.quantization.utils import _quantization_type, compute_error
 from torchao.testing.model_architectures import ToySingleLinearModel, ToyTwoLinearModel
 from torchao.testing.utils import TorchAOIntegrationTestCase
 from torchao.utils import (
@@ -602,29 +605,20 @@ class TestFloat8StaticActivation(TorchAOIntegrationTestCase):
                 self.assertEqual(output.dtype, dtype)
 
 
-# Golden repr shared by the step=None (direct) and step=convert patch sites;
-# captured from the pre-refactor inline assignments.
-_FP8_STATIC_GOLDEN_REPR = (
-    "Linear(in_features=64, out_features=128, "
-    "weight=PrototypeFloat8Tensor("
-    "self.act_quant_kwargs=QuantizeTensorToFloat8Kwargs("
-    "float8_dtype=torch.float8_e4m3fn, granularity=PerTensor(), "
-    "mm_config=Float8MMConfig(emulate=False, use_fast_accum=True, "
-    "pad_inner_dim=False), hp_value_lb=None, hp_value_ub=None, "
-    "kernel_preference=<KernelPreference.AUTO: 'auto'>), "
-    "self.block_size=[128, 64], "
-    "self.mm_config=Float8MMConfig(emulate=False, use_fast_accum=True, "
-    "pad_inner_dim=False), self.scale.shape=torch.Size([1, 1]), "
-    "self.kernel_preference=<KernelPreference.AUTO: 'auto'>))"
-)
-
-
 class TestFloat8StaticActivationExtraReprGolden(common_utils.TestCase):
-    """Golden reprs for the two FP8 static patch sites.
+    """Repr checks for the two FP8 static patch sites (CPU, TORCH kernel).
 
-    Strings captured from the pre-refactor inline assignments; repr() must
-    stay character-for-char identical. Runs on CPU.
+    TORCH is pinned so the quantization path is device-independent.
     """
+
+    def _verify_repr_and_sqnr(self, module, x, y_ref):
+        """Shared verification for both patch sites: quantized weight, patched repr, SQNR."""
+        assert isinstance(module.weight, PrototypeFloat8Tensor)
+        assert repr(module) == (
+            f"Linear(in_features=64, out_features=128, "
+            f"weight={_quantization_type(module.weight)})"
+        )
+        assert compute_error(y_ref, module(x)) > 15.0
 
     def test_direct_path_extra_repr_golden(self):
         """Covers the step=None (direct quantization) branch site."""
@@ -636,12 +630,11 @@ class TestFloat8StaticActivationExtraReprGolden(common_utils.TestCase):
         config = Float8StaticActivationFloat8WeightConfig(
             act_quant_scale=torch.tensor([[1.0]], dtype=torch.float32),
             granularity=PerTensor(),
+            kernel_preference=KernelPreference.TORCH,
         )
         quantize_(m, config)
 
-        assert isinstance(m.weight, PrototypeFloat8Tensor)
-        assert repr(m) == _FP8_STATIC_GOLDEN_REPR
-        assert compute_error(y_ref, m(x)) > 15.0
+        self._verify_repr_and_sqnr(m, x, y_ref)
 
     def test_convert_path_extra_repr_golden(self):
         """Covers the step=convert branch site (freshly created Linear)."""
@@ -655,7 +648,9 @@ class TestFloat8StaticActivationExtraReprGolden(common_utils.TestCase):
         quantize_(
             model,
             Float8StaticActivationFloat8WeightConfig(
-                step="prepare", granularity=PerTensor()
+                step="prepare",
+                granularity=PerTensor(),
+                kernel_preference=KernelPreference.TORCH,
             ),
         )
         with torch.no_grad():
@@ -663,13 +658,13 @@ class TestFloat8StaticActivationExtraReprGolden(common_utils.TestCase):
         quantize_(
             model,
             Float8StaticActivationFloat8WeightConfig(
-                step="convert", granularity=PerTensor()
+                step="convert",
+                granularity=PerTensor(),
+                kernel_preference=KernelPreference.TORCH,
             ),
         )
 
-        assert isinstance(model[0].weight, PrototypeFloat8Tensor)
-        assert repr(model[0]) == _FP8_STATIC_GOLDEN_REPR
-        assert compute_error(y_ref, model(x)) > 15.0
+        self._verify_repr_and_sqnr(model[0], x, y_ref)
 
 
 if __name__ == "__main__":

@@ -4,9 +4,7 @@
 # This source code is licensed under the BSD 3-Clause license found in the
 # LICENSE file in the root directory of this source tree.
 
-import types
 from dataclasses import dataclass
-from functools import partial
 from typing import Optional
 
 import torch
@@ -299,7 +297,7 @@ def _nvfp4_inference_linear_transform(
         )
         linear.weight = torch.nn.Parameter(quantized_weight, requires_grad=False)
         linear.bias = module.bias
-        linear.extra_repr = types.MethodType(_linear_extra_repr, linear)
+        _patch_extra_repr(linear, _linear_extra_repr)
         return linear
 
     elif step is None:
@@ -343,13 +341,11 @@ def _nvfp4_inference_linear_transform(
             parameter_name,
             torch.nn.Parameter(quantized_weight, requires_grad=False),
         )
-        module.extra_repr = types.MethodType(
-            partial(
-                _module_extra_repr,
-                original_extra_repr=module.extra_repr,
-                parameter_name=parameter_name,
-            ),
+        _patch_extra_repr(
             module,
+            _module_extra_repr,
+            original_extra_repr=module.extra_repr,
+            parameter_name=parameter_name,
         )
         return module
 
@@ -402,7 +398,7 @@ def _nvfp4_weight_only_linear_transform(
     )
     # Set triton preference after construction
     module.weight = torch.nn.Parameter(quantized_weight, requires_grad=False)
-    module.extra_repr = types.MethodType(_linear_extra_repr, module)
+    _patch_extra_repr(module, _linear_extra_repr)
     return module
 
 

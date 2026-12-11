@@ -665,10 +665,17 @@ def _module_extra_repr(self, original_extra_repr, parameter_name):
 def _patch_extra_repr(
     module: torch.nn.Module, extra_repr_fn: Callable[..., str], **partial_kwargs
 ) -> None:
-    """Patch ``module.extra_repr`` in place via ``types.MethodType``."""
-    module.extra_repr = types.MethodType(
-        functools.partial(extra_repr_fn, **partial_kwargs), module
+    """Patch ``module.extra_repr`` in place via ``types.MethodType``.
+
+    Only wraps in ``functools.partial`` when ``partial_kwargs`` is given, so
+    no-kwargs bindings keep ``__name__``/``__qualname__`` introspectable.
+    """
+    fn = (
+        functools.partial(extra_repr_fn, **partial_kwargs)
+        if partial_kwargs
+        else extra_repr_fn
     )
+    module.extra_repr = types.MethodType(fn, module)
 
 
 def _fp8_mm_compat(weight: torch.Tensor) -> bool:
