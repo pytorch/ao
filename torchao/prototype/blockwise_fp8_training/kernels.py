@@ -588,8 +588,12 @@ def triton_fp8_blockwise_act_quant_rhs_kernel(
     EPS: tl.constexpr,
     FP8_MAX: tl.constexpr,
 ):
-    pid_m = tl.program_id(axis=0)
-    pid_k = tl.program_id(axis=1)
+    # Flatten the tile space onto gridX (2**31 - 1 blocks) — gridY/Z cap at
+    # 65535, which cdiv(K, NUM_GROUPS) can exceed with the wide K axis.
+    num_k_tiles = (K + NUM_GROUPS - 1) // NUM_GROUPS
+    pid = tl.program_id(axis=0)
+    pid_m = pid // num_k_tiles
+    pid_k = pid % num_k_tiles
 
     # Load (block_size x block_size) tile of x, where input is row major.
     # Each scaling group is (block_size x 1), but we load (block_size x block_size)
@@ -639,8 +643,7 @@ def triton_fp8_blockwise_act_quant_rhs(
 
     def grid(meta):
         return (
-            triton.cdiv(M, meta["BLOCK_SIZE"]),
-            triton.cdiv(K, meta["NUM_GROUPS"]),
+            triton.cdiv(M, meta["BLOCK_SIZE"]) * triton.cdiv(K, meta["NUM_GROUPS"]),
         )
 
     wrap_triton(triton_fp8_blockwise_act_quant_rhs_kernel)[grid](
@@ -685,13 +688,17 @@ def triton_fp8_blockwise_act_quant_transposed_lhs_kernel(
     # transposed dims and in column major format. To facilitate this, given that for a
     # LHS operator the scales must be rowwise, we will be computing colwise scales on the
     # original data, then writing the scaled data rowwise.
-    pid_m = tl.program_id(axis=0)
-    pid_k = tl.program_id(axis=1)
+    #
+    # Flatten the tile space onto gridX (2**31 - 1 blocks) — gridY/Z cap at
+    # 65535, which cdiv(K, NUM_GROUPS) can exceed with the wide K axis.
+    num_k_tiles = (K + NUM_GROUPS - 1) // NUM_GROUPS
+    pid = tl.program_id(axis=0)
+    pid_m = pid // num_k_tiles
+    pid_k = pid % num_k_tiles
 
     # Load (block_size x num_groups) block of input, where input is row major.
     # We will be computing (block_size x 1) scaling factors (columns), and computing
-    # `num_groups` at a time, so we aren't parallelizing with 1 thread per column,
-    # which will fail to launch for large tensors, due to max block number of 65535.
+    # `num_groups` at a time, so we aren't parallelizing with 1 thread per column.
     m_offs = pid_m * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     k_offs = pid_k * NUM_GROUPS + tl.arange(0, NUM_GROUPS)
     x_offs = m_offs[:, None] * x_stride_dim_0 + k_offs[None, :] * x_stride_dim_1
@@ -745,8 +752,7 @@ def triton_fp8_blockwise_act_quant_transposed_lhs(
 
     def grid(meta):
         return (
-            triton.cdiv(M, meta["BLOCK_SIZE"]),
-            triton.cdiv(K, meta["NUM_GROUPS"]),
+            triton.cdiv(M, meta["BLOCK_SIZE"]) * triton.cdiv(K, meta["NUM_GROUPS"]),
         )
 
     wrap_triton(triton_fp8_blockwise_act_quant_transposed_lhs_kernel)[grid](
