@@ -1826,20 +1826,34 @@ def dequantize_weight_(
     *,
     output_dtype: Optional[torch.dtype] = None,
 ) -> nn.Module:
-    """Revert a tensor-subclass wrapped weight back to a plain tensor, in place.
+    """Revert a weight quantized by ``quantize_`` back to a high-precision
+    ``nn.Parameter``, in place.
 
-    The wrap carrier's counterpart of the swap carrier's ``to_linear`` revert:
-    restores ``parameter_name`` from the subclass' own ``dequantize()``
+    Replaces ``parameter_name`` on ``module`` with a plain ``nn.Parameter``
+    holding the result of the tensor subclass' own ``dequantize()``
     (``Float8Tensor`` / ``MXTensor``), keeping the module object, state-dict
-    keys and ``requires_grad`` unchanged. No-op when the parameter is not a
-    wrapped ``Float8Tensor`` / ``MXTensor`` (so repeated calls are safe).
-    DTensor-wrapped weights are not supported.
+    keys and ``requires_grad`` unchanged.
+
+    The result is the dequantized weight, not the original weight:
+    quantization is not invertible, so the revert is lossy. ``bias`` and any
+    activation-quantization settings carried by the tensor are not restored.
+
+    Works on a single module; to revert a whole model, call it for each
+    module, e.g. ``for module in model.modules(): dequantize_weight_(module)``.
+
+    No-op when the parameter is already a plain tensor (so repeated calls are
+    safe); raises ``NotImplementedError`` for other quantized tensor
+    subclasses (e.g. int4 / int8 weights). DTensor-wrapped weights are
+    silently ignored.
 
     Args:
         module (nn.Module): The module whose parameter should be reverted.
-        parameter_name (str): Name of the parameter to revert; defaults to "weight".
-        output_dtype (Optional[torch.dtype]): Dtype for the dequantized tensor;
-            defaults to the subclass' own default (the original high-precision dtype).
+        parameter_name (str): Name of the parameter to revert; defaults to
+            "weight".
+        output_dtype (Optional[torch.dtype]): Dtype of the dequantized tensor.
+            ``None`` (default) lets the subclass choose its own default dtype
+            (the tensor's ``self.dtype``), which for the standard quantization
+            paths is the original high-precision dtype.
 
     Returns:
         nn.Module: The same module.
@@ -1848,16 +1862,26 @@ def dequantize_weight_(
     param = getattr(module, parameter_name, None)
     if not isinstance(param, torch.nn.Parameter):
         return module
-    # Lazy import: prototype/mx_formats imports torchao.quantization at module
-    # level, so a module-level import here would cycle.
+    # function-level: these modules import torchao.quantization at module level
+    from torchao.utils import TorchAOBaseTensor
+
+    if not isinstance(param, TorchAOBaseTensor):
+        return module
     from torchao.prototype.mx_formats.mx_tensor import MXTensor
 
     if not isinstance(param, (Float8Tensor, MXTensor)):
-        return module
-    plain = param.dequantize(output_dtype)
+        raise NotImplementedError(
+            "dequantize_weight_ only supports Float8Tensor and MXTensor "
+            f"weights, got {type(param).__name__}"
+        )
+    # dequantize() would otherwise build autograd history the new Parameter discards
+    with torch.no_grad():
+        plain = param.dequantize(output_dtype)
     setattr(
         module,
         parameter_name,
         torch.nn.Parameter(plain, requires_grad=param.requires_grad),
     )
+    # undo the extra_repr patch installed by quantize_ (it stacks on re-quantize)
+    module.__dict__.pop("extra_repr", None)
     return module
