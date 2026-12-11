@@ -1402,15 +1402,17 @@ if _triton_kernels_defined:
         offs_n = pid_n * BN + tl.arange(0, BN)
         m_real = offs_m < M
         n_real = offs_n < N
+        offs_m_i64 = offs_m.to(tl.int64)
+        offs_n_i64 = offs_n.to(tl.int64)
         x = tl.load(
-            x_ptr + offs_m[:, None] * sxm + offs_n[None, :] * sxn,
+            x_ptr + offs_m_i64[:, None] * sxm + offs_n_i64[None, :] * sxn,
             mask=m_real[:, None] & n_real[None, :],
             other=0.0,
         ).to(tl.float32)  # (BM, BN); padded rows/cols read as 0
         # one scale per 32x32 block: reshape (RB, 32, CB, 32); reduce the within-block 32-row axis
         # first, then let the helper reduce the within-block 32-col axis (max is associative).
         xr = tl.reshape(x, (RB, 32, CB, 32))
-        partial = tl.max(tl.abs(xr), axis=1)  # (RB, CB, 32)
+        partial = _triton_amax_nan_as_inf(tl.abs(xr), axis=1)  # (RB, CB, 32)
         rcp, b = _triton_calculate_scale_rceil(
             partial, axis=2, USE_PTX=not IS_ROCM
         )  # both (RB, CB); b is uint8
@@ -1419,7 +1421,7 @@ if _triton_kernels_defined:
         # second operand row-major, so the dim-M frame reuses this qdata (transposed) and only needs
         # its own swizzled scale below.
         tl.store(
-            yk_ptr + offs_m[:, None] * sykm + offs_n[None, :] * sykn,
+            yk_ptr + offs_m_i64[:, None] * sykm + offs_n_i64[None, :] * sykn,
             q,
             mask=m_real[:, None] & n_real[None, :],
         )
@@ -1428,9 +1430,9 @@ if _triton_kernels_defined:
         row_k = offs_m[:, None]  # (BM, 1)
         col_k = (pid_n * CB + tl.arange(0, CB))[None, :]  # (1, CB)
         r128k = row_k % 128
-        flat_k = (((row_k // 128) * NCB_K + col_k // 4) * 32 + r128k % 32) * 16 + (
-            r128k // 32 * 4 + col_k % 4
-        )
+        flat_k = (
+            ((row_k // 128).to(tl.int64) * NCB_K + col_k // 4) * 32 + r128k % 32
+        ) * 16 + (r128k // 32 * 4 + col_k % 4)
         real_k = m_real[:, None] & (col_k < (N // 32))
         tl.store(sk_ptr + flat_k, tl.where(real_k, b_exp_k, 0))
         # swizzled sm store: scale (N, M//32) transposed, block scale expanded over 32 cols.
@@ -1438,9 +1440,9 @@ if _triton_kernels_defined:
         row_m = offs_n[None, :]  # (1, BN)
         col_m = (pid_m * RB + tl.arange(0, RB))[:, None]  # (RB, 1)
         r128m = row_m % 128
-        flat_m = (((row_m // 128) * NCB_M + col_m // 4) * 32 + r128m % 32) * 16 + (
-            r128m // 32 * 4 + col_m % 4
-        )
+        flat_m = (
+            ((row_m // 128).to(tl.int64) * NCB_M + col_m // 4) * 32 + r128m % 32
+        ) * 16 + (r128m // 32 * 4 + col_m % 4)
         real_m = (offs_n[None, :] < N) & (col_m < (M // 32))
         tl.store(sm_ptr + flat_m, tl.where(real_m, b_exp_m, 0))
 

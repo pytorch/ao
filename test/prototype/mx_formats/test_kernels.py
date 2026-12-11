@@ -1187,3 +1187,110 @@ def test_triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale(M, K):
         f"swizzle_dim0_qdata_dim01_scale (dim-m): "
         f"sqnr={sqnr_m.item():.2f} dB below 15 dB"
     )
+
+
+@pytest.mark.skipif(not has_triton(), reason="unsupported without triton")
+@pytest.mark.skipif(
+    not (is_sm_at_least_100() and is_cuda_version_at_least(12, 8)) and not is_MI350(),
+    reason="mxfp8 requires CUDA >= 12.8 with capability >= 10.0 or ROCm gfx950+.",
+)
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float32))
+def test_mxfp8_32x32_nan_and_inf_handling(dtype):
+    """Verify NaN/+inf/-inf in 32x32 blocks emit 0xFF scales and NaN qdata
+    without corrupting sibling finite blocks."""
+    torch.manual_seed(0)
+    x = torch.randn(128, 128, dtype=dtype, device="cuda")
+    # Block (0, 0): single NaN in a finite block (tests axis=1 reduction).
+    x[:32, :32] = 1.0
+    x[17, 23] = float("nan")
+    # Block (0, 1): +inf in a finite block.
+    x[:32, 32:64] = 1.0
+    x[5, 40] = float("inf")
+    # Block (1, 0): -inf in a finite block.
+    x[32:64, :32] = -1.0
+    x[42, 11] = float("-inf")
+
+    qk, sk, sm = triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale(x)
+    qk_ref, sk_ref = _ref_mxfp8_32x32_swizzle_dim0(x)
+    _, sm_ref = _ref_mxfp8_32x32_swizzle_dim1(x)
+
+    nan_mask = torch.isnan(qk_ref.float())
+    assert torch.equal(torch.isnan(qk.float()), nan_mask)
+    assert torch.equal(
+        qk.view(torch.uint8)[~nan_mask], qk_ref.view(torch.uint8)[~nan_mask]
+    )
+    assert torch.equal(sk.view(torch.uint8).reshape(-1), sk_ref)
+    assert torch.equal(sm.view(torch.uint8).reshape(-1), sm_ref)
+
+    sk_unswz = from_blocked(sk.view(torch.uint8).reshape(-1), 128, 4)
+    block_scales_k = sk_unswz[::32]  # (4, 4)
+    assert block_scales_k[0, 0].item() == 0xFF
+    assert block_scales_k[0, 1].item() == 0xFF
+    assert block_scales_k[1, 0].item() == 0xFF
+    assert block_scales_k[1, 1].item() != 0xFF
+    assert torch.all(block_scales_k[2:, :] != 0xFF)
+    assert torch.all(block_scales_k[:2, 2:] != 0xFF)
+
+    sm_unswz = from_blocked(sm.view(torch.uint8).reshape(-1), 128, 4)
+    block_scales_m = sm_unswz[::32]  # (4, 4)
+    assert torch.equal(block_scales_m, block_scales_k.t())
+
+
+@pytest.mark.skipif(not has_triton(), reason="unsupported without triton")
+@pytest.mark.skipif(
+    not (is_sm_at_least_100() and is_cuda_version_at_least(12, 8)) and not is_MI350(),
+    reason="mxfp8 requires CUDA >= 12.8 with capability >= 10.0 or ROCm gfx950+.",
+)
+def test_mxfp8_32x32_large_tensor_int64_offsets():
+    """Verify int64 pointer/scale offsets for tensors with > 2^31 elements."""
+    torch.cuda.empty_cache()
+    free_mem, _ = torch.cuda.mem_get_info()
+    if free_mem < 12 * 1024**3:
+        pytest.skip(
+            f"requires >= 12 GiB free CUDA memory, got {free_mem / 1024**3:.1f} GiB"
+        )
+
+    M, N = 65568, 32768  # 2,148,532,224 elements > 2^31 - 1
+    x = qk = sk = sm = None
+    try:
+        torch.manual_seed(0)
+        x = torch.zeros((M, N), dtype=torch.bfloat16, device="cuda")
+        head_x = torch.randn(32, 32, dtype=torch.bfloat16, device="cuda")
+        tail_x = torch.randn(32, 32, dtype=torch.bfloat16, device="cuda") * 4.0
+        x[:32, :32] = head_x
+        x[65536:, 32736:] = tail_x
+
+        qk, sk, sm = triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale(x)
+
+        head_q_ref, head_sk_ref = _ref_mxfp8_32x32_swizzle_dim0(head_x)
+        tail_q_ref, tail_sk_ref = _ref_mxfp8_32x32_swizzle_dim0(tail_x)
+        head_scale_ref = from_blocked(head_sk_ref, 32, 1).squeeze(1)
+        tail_scale_ref = from_blocked(tail_sk_ref, 32, 1).squeeze(1)
+
+        # Spot-check both leading and trailing (32, 32) blocks without allocating a full reference.
+        assert torch.equal(qk[:32, :32].view(torch.uint8), head_q_ref.view(torch.uint8))
+        assert torch.equal(
+            qk[65536:, 32736:].view(torch.uint8), tail_q_ref.view(torch.uint8)
+        )
+
+        head_sk_tile = from_blocked(
+            sk.view(torch.uint8)[0, 0].contiguous().reshape(-1), 128, 4
+        )
+        assert torch.equal(head_sk_tile[:32, 0], head_scale_ref)
+
+        # Trailing block: row_k in [65536, 65568) -> r_blk=512, r128k=0..31; col_k=1023 -> c_blk=255, c4=3.
+        tail_sk_tile = from_blocked(
+            sk.view(torch.uint8)[512, 255].contiguous().reshape(-1), 128, 4
+        )
+        assert torch.equal(tail_sk_tile[:32, 3], tail_scale_ref)
+        assert torch.all(tail_sk_tile[32:, :] == 0)
+
+        # Transposed scale: row_m in [32736, 32768) -> r_blk=255, r128m=96..127; col_m=2048 -> c_blk=512, c4=0.
+        tail_sm_tile = from_blocked(
+            sm.view(torch.uint8)[255, 512].contiguous().reshape(-1), 128, 4
+        )
+        assert torch.equal(tail_sm_tile[96:128, 0], tail_scale_ref)
+        assert torch.all(tail_sm_tile[:, 1:] == 0)
+    finally:
+        del x, qk, sk, sm
+        torch.cuda.empty_cache()
