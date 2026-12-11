@@ -1267,6 +1267,14 @@ def _fuse_linear_bn_(m: GraphModule) -> None:
                 )
                 continue
 
+        # Folding changes the output values seen by every user of this Linear.
+        # Export can also use the sym_size.int overload for shape-only queries.
+        if any(
+            user is not bn_node and user.target != torch.ops.aten.sym_size.int
+            for user in _filter_sym_size_users(linear_node)
+        ):
+            continue
+
         linear_weight_node = linear_node.args[1]
         linear_bias_node = linear_node.args[2] if len(linear_node.args) > 2 else None
         fold_bn_weights_into_linear_node(
