@@ -772,3 +772,129 @@ def test_nvfp4_per_expert_scale():
 
     xc_dq_ref = torch.cat([x0_dq, x1_dq], dim=0).view(E, N, K)
     torch.testing.assert_close(xc_dq_ref, xc_dq, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("is_swizzled_scales", [False, True])
+@pytest.mark.parametrize("pad_m_to,pad_k_to", [(1, 16), (16, 32)])
+@pytest.mark.parametrize("shape", [(17, 20), (50, 80), (24, 33), (2, 19, 25)])
+def test_nvfp4_non_divisible_padding(is_swizzled_scales, pad_m_to, pad_k_to, shape):
+    data = torch.randn(*shape, dtype=torch.bfloat16, device="cuda")
+    scale = per_tensor_amax_to_scale(torch.amax(torch.abs(data)))
+    tensor = NVFP4Tensor.to_nvfp4(
+        data,
+        per_tensor_scale=scale,
+        is_swizzled_scales=is_swizzled_scales,
+        pad_m_to=pad_m_to,
+        pad_k_to=pad_k_to,
+    )
+    assert tensor.shape == shape
+    reconstructed = tensor.dequantize(torch.bfloat16)
+    assert reconstructed.shape == shape
+    assert compute_error(data, reconstructed) >= 8.0
+
+    # Transpose preserves swapped logical shape and dequantizes accurately
+    if len(shape) == 2:
+        t_tensor = tensor.t()
+        assert t_tensor.shape == (shape[1], shape[0])
+        torch.testing.assert_close(
+            t_tensor.dequantize(torch.bfloat16), reconstructed.t(), atol=0, rtol=0
+        )
+        assert tensor.get_hp_scales().shape == (shape[0], ceil_div(shape[1], 16))
+    else:
+        t_tensor = tensor.transpose(-2, -1)
+        assert t_tensor.shape == (shape[0], shape[2], shape[1])
+        torch.testing.assert_close(
+            t_tensor.dequantize(torch.bfloat16),
+            reconstructed.transpose(-2, -1),
+            atol=0,
+            rtol=0,
+        )
+
+    # Flatten / unflatten preserves logical orig_shape
+    names, ctx = tensor.__tensor_flatten__()
+    inner = {n: getattr(tensor, n) for n in names}
+    unflattened = NVFP4Tensor.__tensor_unflatten__(
+        inner, ctx, tensor.shape, tensor.stride()
+    )
+    assert unflattened.shape == shape
+    torch.testing.assert_close(
+        unflattened.dequantize(torch.bfloat16), reconstructed, atol=0, rtol=0
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("shapes", [(17, 50, 20), (32, 80, 24), (5, 33, 18)])
+@pytest.mark.parametrize("bias", [True, False])
+def test_nvfp4_non_divisible_dynamic_dispatch_mocked(shapes, bias):
+    from unittest.mock import patch
+
+    m, k, n = shapes
+    A = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
+    B = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
+    bias_t = torch.randn(n, dtype=torch.bfloat16, device="cuda") if bias else None
+
+    B_nvfp4 = NVFP4Tensor.to_nvfp4(
+        B,
+        per_tensor_scale=per_tensor_amax_to_scale(torch.amax(torch.abs(B))),
+        is_swizzled_scales=True,
+        act_quant_kwargs=QuantizeTensorToNVFP4Kwargs(
+            is_swizzled_scales=True,
+            use_dynamic_per_tensor_scale=True,
+        ),
+        pad_m_to=16,
+        pad_k_to=32,
+    )
+    assert B_nvfp4.shape == (n, k)
+
+    def fake_scaled_mm(mat1, mat2, scale_a, scale_b, bias=None, out_dtype=None):
+        assert mat1.dtype == torch.float4_e2m1fn_x2
+        assert mat2.dtype == torch.float4_e2m1fn_x2
+        assert mat1.size(1) % 16 == 0, f"K_pad//2 must be div by 16, got {mat1.size(1)}"
+        assert mat2.size(0) % 16 == 0 and mat2.size(1) % 16 == 0
+        expected_k_blocks = ceil_div(mat1.size(1) * 2, 16)
+        padded_k_blocks = ceil_div(expected_k_blocks, 4) * 4
+        assert scale_a.numel() == ceil_div(mat1.size(0), 128) * 128 * padded_k_blocks
+        assert scale_b.numel() == ceil_div(mat2.size(1), 128) * 128 * padded_k_blocks
+        if bias is not None:
+            assert bias.shape == (mat2.size(1),)
+        out = torch.zeros(
+            mat1.size(0), mat2.size(1), dtype=out_dtype, device=mat1.device
+        )
+        return out if bias is None else out + bias
+
+    with patch("torch._scaled_mm", side_effect=fake_scaled_mm):
+        y = F.linear(A, B_nvfp4, bias_t)
+    assert y.shape == (m, n)
+    if bias_t is not None:
+        torch.testing.assert_close(y, bias_t.unsqueeze(0).expand(m, n), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.skipif(
+    not is_sm_at_least_100(), reason="CUDA capability >= 10.0 required for fp4"
+)
+@pytest.mark.parametrize("shapes", [(17, 50, 20), (32, 80, 24), (5, 33, 18)])
+@pytest.mark.parametrize("bias", [True, False])
+@torch.no_grad()
+def test_nvfp4_non_divisible_dynamic_sm100(shapes, bias):
+    m, k, n = shapes
+    A = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
+    B = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
+    bias_t = torch.randn(n, dtype=torch.bfloat16, device="cuda") if bias else None
+    C_ref = F.linear(A, B, bias_t)
+
+    B_nvfp4 = NVFP4Tensor.to_nvfp4(
+        B,
+        per_tensor_scale=per_tensor_amax_to_scale(torch.amax(torch.abs(B))),
+        is_swizzled_scales=True,
+        act_quant_kwargs=QuantizeTensorToNVFP4Kwargs(
+            is_swizzled_scales=True,
+            use_dynamic_per_tensor_scale=True,
+        ),
+        pad_m_to=16,
+        pad_k_to=32,
+    )
+    C_nvfp4 = F.linear(A, B_nvfp4, bias_t)
+    assert C_nvfp4.shape == C_ref.shape
+    assert compute_error(C_ref, C_nvfp4) >= 15.0
