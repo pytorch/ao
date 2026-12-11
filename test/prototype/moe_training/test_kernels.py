@@ -282,6 +282,100 @@ def test_triton_mx_block_rearrange_2d_M_groups(
     )
 
 
+@skip_if_rocm("ROCm enablement in progress")
+@pytest.mark.parametrize(
+    "n_groups,explicit_offsets",
+    [
+        (3, None),
+        (5, None),
+        (6, None),
+        (12, None),
+        (3, [128, 128, 384]),
+    ],
+)
+def test_triton_mx_block_rearrange_2d_M_groups_non_power_of_2(
+    n_groups: int,
+    explicit_offsets,
+):
+    device = "cuda"
+    block_size = 32
+    k = 256
+    if explicit_offsets is not None:
+        m = explicit_offsets[-1]
+        input_group_offsets = torch.tensor(
+            explicit_offsets, dtype=torch.int32, device=device
+        )
+    else:
+        m = 1024
+        input_group_offsets = generate_jagged_offs(
+            n_groups, m, multiple_of=block_size, device=device
+        )
+
+    input_data = torch.randn(m, k, device=device)
+    e8m0_scales, _ = to_mx(
+        input_data, elem_dtype=torch.float8_e4m3fn, block_size=block_size
+    )
+
+    ref_out_scales, _ = torch_to_blocked_2d_M_groups(
+        e8m0_scales, input_group_offsets, block_size=block_size
+    )
+    triton_out_scales = triton_mx_block_rearrange_2d_M_groups(
+        e8m0_scales,
+        input_group_offsets,
+    )
+    assert torch.equal(
+        ref_out_scales.view(torch.uint8), triton_out_scales.view(torch.uint8)
+    ), "blocked scales not equal"
+
+
+@skip_if_rocm("ROCm enablement in progress")
+@pytest.mark.parametrize(
+    "n_groups,explicit_scale_offsets",
+    [
+        (3, None),
+        (5, None),
+        (6, None),
+        (12, None),
+        (3, [16, 16, 48]),
+    ],
+)
+def test_triton_mx_block_rearrange_2d_K_groups_non_power_of_2(
+    n_groups: int,
+    explicit_scale_offsets,
+):
+    device = "cuda"
+    block_size = 32
+    m = 256
+    if explicit_scale_offsets is not None:
+        total_k = explicit_scale_offsets[-1] * block_size
+        scale_group_offsets = torch.tensor(
+            explicit_scale_offsets, dtype=torch.int32, device=device
+        )
+    else:
+        total_k = 1024
+        input_group_offsets = generate_jagged_offs(
+            n_groups, total_k, multiple_of=block_size, device=device
+        )
+        scale_group_offsets = input_group_offsets // block_size
+
+    input_data = torch.randn(m, total_k, device=device)
+    e8m0_scales, _ = to_mx(
+        input_data, elem_dtype=torch.float8_e4m3fn, block_size=block_size
+    )
+
+    ref_out_scales, _ = torch_to_blocked_2d_K_groups(
+        e8m0_scales,
+        scale_group_offsets,
+    )
+    triton_out_scales = triton_mx_block_rearrange_2d_K_groups(
+        e8m0_scales,
+        scale_group_offsets,
+    )
+    assert torch.equal(
+        ref_out_scales.view(torch.uint8), triton_out_scales.view(torch.uint8)
+    ), "blocked scales not equal"
+
+
 @pytest.mark.skipif(
     not _is_sm_10x(),
     reason="MXFP8 requires CUDA SM 10.x",
