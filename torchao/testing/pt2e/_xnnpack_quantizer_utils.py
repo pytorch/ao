@@ -14,6 +14,7 @@ from typing import Callable, NamedTuple, Optional
 import torch
 import torch.nn.functional as F
 from torch._subclasses import FakeTensor
+from torch._subclasses.fake_tensor import get_fake_mode
 from torch.fx import Node
 from torch.fx.passes.utils.matcher_with_name_node_map_utils import (
     SubgraphMatcherWithNameNodeMap,
@@ -1121,7 +1122,7 @@ def _convert_scalars_to_attrs(model: torch.fx.GraphModule) -> torch.fx.GraphModu
             tensor_constant_name = get_new_attr_name(model)
             float_tensor = torch.tensor(float(args[i]))
             model.register_buffer(tensor_constant_name, float_tensor)
-            fake_mode = n.meta["val"].fake_mode
+            fake_mode = get_fake_mode(n.meta["val"])
             with model.graph.inserting_before(n):
                 get_attr_node = model.graph.create_node(
                     "get_attr", tensor_constant_name, (), {}
