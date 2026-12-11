@@ -170,10 +170,19 @@ class MXFP8TrainingOpConfig(TrainingOpBaseConfig):
     # Whether to pad the token group sizes to multiples of 32 (MXFP8 scaling block size).
     pad_token_groups_for_grouped_mm: bool = False
 
+    # Whether to wrap 2D linear weights in WeightWithDynamicMXFP8CastTensor for MXFP8 FSDP2 all-gather.
+    enable_fsdp_mxfp8_all_gather: bool = False
+
+    # Whether FSDP2 all-gather should gather both rowwise and colwise MXFP8 shards (required for activation checkpointing with reshard_after_forward=True).
+    fsdp_all_gather_both_orientations: bool = False
+
     @classmethod
     def from_recipe(
         cls,
         recipe: MXFP8TrainingRecipe,
+        *,
+        enable_fsdp_mxfp8_all_gather: bool = False,
+        fsdp_all_gather_both_orientations: bool = False,
     ) -> "MXFP8TrainingOpConfig":
         """Factory method to create a MXFP8TrainingOpConfig from a MXFP8TrainingRecipe."""
         if recipe == MXFP8TrainingRecipe.MXFP8_RCEIL:
@@ -183,6 +192,8 @@ class MXFP8TrainingOpConfig(TrainingOpBaseConfig):
                 wgrad_with_hp=False,
                 scale_calculation_mode=ScaleCalculationMode.RCEIL,
                 pad_token_groups_for_grouped_mm=False,
+                enable_fsdp_mxfp8_all_gather=enable_fsdp_mxfp8_all_gather,
+                fsdp_all_gather_both_orientations=fsdp_all_gather_both_orientations,
             )
         elif recipe == MXFP8TrainingRecipe.MXFP8_RCEIL_WGRAD_WITH_HP:
             return cls(
@@ -191,6 +202,8 @@ class MXFP8TrainingOpConfig(TrainingOpBaseConfig):
                 wgrad_with_hp=True,
                 scale_calculation_mode=ScaleCalculationMode.RCEIL,
                 pad_token_groups_for_grouped_mm=False,
+                enable_fsdp_mxfp8_all_gather=enable_fsdp_mxfp8_all_gather,
+                fsdp_all_gather_both_orientations=fsdp_all_gather_both_orientations,
             )
         elif recipe == MXFP8TrainingRecipe.MXFP8_EMULATED_RCEIL:
             return cls(
@@ -199,6 +212,8 @@ class MXFP8TrainingOpConfig(TrainingOpBaseConfig):
                 wgrad_with_hp=False,
                 scale_calculation_mode=ScaleCalculationMode.RCEIL,
                 pad_token_groups_for_grouped_mm=False,
+                enable_fsdp_mxfp8_all_gather=enable_fsdp_mxfp8_all_gather,
+                fsdp_all_gather_both_orientations=fsdp_all_gather_both_orientations,
             )
         else:
             raise ValueError(f"Unsupported MXFP8 recipe: {recipe}")
@@ -212,6 +227,10 @@ class MXFP8TrainingOpConfig(TrainingOpBaseConfig):
                 and self.scale_calculation_mode == other.scale_calculation_mode
                 and self.pad_token_groups_for_grouped_mm
                 == other.pad_token_groups_for_grouped_mm
+                and self.enable_fsdp_mxfp8_all_gather
+                == other.enable_fsdp_mxfp8_all_gather
+                and self.fsdp_all_gather_both_orientations
+                == other.fsdp_all_gather_both_orientations
             )
         return NotImplemented
 
@@ -223,6 +242,8 @@ class MXFP8TrainingOpConfig(TrainingOpBaseConfig):
                 self.wgrad_with_hp,
                 self.scale_calculation_mode,
                 self.pad_token_groups_for_grouped_mm,
+                self.enable_fsdp_mxfp8_all_gather,
+                self.fsdp_all_gather_both_orientations,
             )
         )
 

@@ -653,24 +653,36 @@ class MXTensor(TorchAOBaseTensor):
         )
 
         triton_kernel_supported = (
-            elem_dtype == torch.float8_e4m3fn and not is_swizzled_scales
+            elem_dtype == torch.float8_e4m3fn
+            and data_hp.is_cuda
+            and data_hp.dtype == torch.bfloat16
         )
         if (
             mxfp8_dim0_cast_kernel_choice == MXFP8Dim0CastKernelChoice.TORCH
             or kernel_preference == KernelPreference.EMULATED
+            or not triton_kernel_supported
         ):
             scale_e8m0_biased, data_lp = to_mx(
                 data_hp, elem_dtype, block_size, scaling_mode, is_swizzled_scales
             )
         else:
-            assert triton_kernel_supported, (
-                f"triton kernel unsupported for {data_hp.dtype=}, {elem_dtype=}, {scaling_mode=}, {is_swizzled_scales=}"
-            )
             data_lp, scale_e8m0_biased = triton_to_mxfp8_dim0(
                 data_hp,
                 inner_block_size=block_size,
                 scaling_mode=scaling_mode.value,
             )
+            if is_swizzled_scales:
+                leading_dims, M, K = (
+                    data_hp.shape[:-2],
+                    data_hp.shape[-2],
+                    data_hp.shape[-1],
+                )
+                scale_shape = (math.prod(leading_dims) * M, K // block_size)
+                scale = to_blocked(
+                    scale_e8m0_biased.view(scale_shape), use_triton_kernel=True
+                ).flatten()
+                scale_M, scale_K = hp_data_dims_to_swizzled_scale_dims_mx(M, K)
+                scale_e8m0_biased = scale.view(*leading_dims, scale_M, scale_K)
         return MXTensor(
             data_lp,
             scale_e8m0_biased,
@@ -681,6 +693,160 @@ class MXTensor(TorchAOBaseTensor):
             act_quant_kwargs,
             is_swizzled_scales,
         )
+
+    def fsdp_pre_all_gather(
+        self,
+        mesh,
+        outer_size=None,
+        outer_stride=None,
+        module=None,
+        mp_policy=None,
+    ):
+        """
+        FSDP2 pre-all-gather hook for ``MXTensor``.
+
+        Transmits quantized FP8 ``qdata`` (1 B/el) and ``uint8``-viewed E8M0
+        ``scale`` (1/32 B/el) directly across FSDP2 all-gather (1.03125 B/el total)
+        with zero BF16 unpack/dequantization.
+        """
+        from torchao.prototype.mx_formats.fsdp_utils import (
+            _SUPPORTED_FSDP_MXFP8_DTYPES,
+            _pack_scale_for_wire,
+            validate_mxfp8_fsdp_shard_alignment,
+        )
+
+        if self.elem_dtype not in _SUPPORTED_FSDP_MXFP8_DTYPES:
+            raise ValueError(
+                f"MXTensor FSDP2 all-gather supports elem_dtype in "
+                f"{_SUPPORTED_FSDP_MXFP8_DTYPES}, got {self.elem_dtype}"
+            )
+        world_size = mesh.size() if mesh is not None else None
+        validate_mxfp8_fsdp_shard_alignment(
+            self.shape,
+            self.block_size,
+            outer_size=outer_size,
+            world_size=world_size,
+            require_both_dims_aligned=True,
+        )
+        rows, cols = int(self.shape[0]), int(self.shape[1])
+        inferred_outer = (
+            (int(outer_size[0]), int(outer_size[1]))
+            if outer_size is not None
+            else (rows * (world_size or 1), cols)
+        )
+        is_transposed = not self.qdata.is_contiguous()
+        if is_transposed:
+            if not self.qdata.t().is_contiguous():
+                raise ValueError(
+                    "MXTensor FSDP2 all-gather requires row-major or column-major qdata"
+                )
+            if self.is_swizzled_scales:
+                raise ValueError(
+                    "Transposed MXTensor with swizzled scales is not supported in FSDP2 all-gather"
+                )
+            qdata_wire = self.qdata.contiguous()
+            scale_wire = (
+                self.scale.view(torch.uint8)
+                .reshape(rows // self.block_size, cols)
+                .contiguous()
+            )
+            wire_is_swizzled = False
+        else:
+            qdata_wire = self.qdata.contiguous()
+            scale_wire, wire_is_swizzled = _pack_scale_for_wire(
+                self.scale,
+                rows,
+                cols,
+                self.block_size,
+                bool(self.is_swizzled_scales),
+            )
+        metadata = (inferred_outer, is_transposed, wire_is_swizzled)
+        return (qdata_wire, scale_wire), metadata
+
+    def fsdp_post_all_gather(
+        self,
+        all_gather_outputs,
+        metadata,
+        param_dtype: torch.dtype,
+        *,
+        out: Optional[torch.Tensor] = None,
+    ):
+        """
+        FSDP2 post-all-gather hook for ``MXTensor``.
+
+        Reconstructs the unsharded ``MXTensor`` directly from gathered FP8 ``qdata``
+        and E8M0 ``scale`` buffers with zero BF16 unpack and zero re-quantization.
+        """
+        from torchao.prototype.mx_formats.fsdp_utils import _unpack_scale_from_wire
+
+        orig_shape, is_transposed, wire_is_swizzled = metadata
+        orig_rows, orig_cols = int(orig_shape[0]), int(orig_shape[1])
+        qdata_gathered, scale_wire = all_gather_outputs
+        target_orig_dtype = param_dtype if param_dtype is not None else self.orig_dtype
+
+        if out is not None:
+            target = out._local_tensor if isinstance(out, DTensor) else out
+            if not isinstance(target, MXTensor):
+                raise RuntimeError(
+                    f"Expected out to be MXTensor or DTensor(_local_tensor=MXTensor), got {type(out)}"
+                )
+            if is_transposed:
+                target.qdata.copy_(qdata_gathered.reshape(orig_rows, orig_cols))
+                target.scale.t().view(torch.uint8).copy_(
+                    scale_wire.reshape(orig_rows // self.block_size, orig_cols).t()
+                )
+            else:
+                qdata_out = qdata_gathered.reshape(orig_rows, orig_cols)
+                scale_out, extra_tensors = _unpack_scale_from_wire(
+                    scale_wire,
+                    orig_rows,
+                    orig_cols,
+                    self.block_size,
+                    bool(self.is_swizzled_scales),
+                    wire_is_swizzled,
+                )
+                target.qdata = qdata_out
+                if extra_tensors:
+                    target.scale.view(torch.uint8).copy_(scale_out.view(torch.uint8))
+                else:
+                    target.scale = scale_out
+            target.orig_dtype = target_orig_dtype
+            return None
+
+        extra_tensors: tuple[torch.Tensor, ...] = ()
+        if is_transposed:
+            qdata_kn = qdata_gathered.reshape(orig_rows, orig_cols).t().contiguous()
+            scale_kn = (
+                scale_wire.reshape(orig_rows // self.block_size, orig_cols)
+                .t()
+                .contiguous()
+                .view(torch.float8_e8m0fnu)
+            )
+            qdata_out = qdata_kn.t()
+            scale_out = scale_kn.t()
+            extra_tensors = (qdata_kn, scale_kn)
+        else:
+            qdata_out = qdata_gathered.reshape(orig_rows, orig_cols)
+            scale_out, extra_tensors = _unpack_scale_from_wire(
+                scale_wire,
+                orig_rows,
+                orig_cols,
+                self.block_size,
+                bool(self.is_swizzled_scales),
+                wire_is_swizzled,
+            )
+
+        unsharded = MXTensor(
+            qdata_out,
+            scale_out,
+            self.elem_dtype,
+            self.block_size,
+            target_orig_dtype,
+            self.kernel_preference,
+            self.act_quant_kwargs,
+            self.is_swizzled_scales,
+        )
+        return unsharded, extra_tensors
 
     # Do not force the MXTensor type on the returned tensor
     __torch_function__ = torch._C._disabled_torch_function_impl
@@ -903,6 +1069,105 @@ def mx_view_op(func, types, args, kwargs):
         args[0].act_quant_kwargs,
         args[0].is_swizzled_scales,
     )
+
+
+@implements([aten.as_strided.default])
+def mx_as_strided(func, types, args, kwargs):
+    x, size, stride = args[0], args[1], args[2]
+    storage_offset = args[3] if len(args) > 3 else x.qdata.storage_offset()
+    qdata_size = size
+    if x.elem_dtype == torch.float4_e2m1fn_x2:
+        qdata_size = tensor_size_hp_to_fp4x2(size, x.qdata.is_contiguous())
+    new_qdata = aten.as_strided.default(x.qdata, qdata_size, stride, storage_offset)
+    return return_and_correct_aliasing(
+        func,
+        args,
+        kwargs,
+        MXTensor(
+            new_qdata,
+            x.scale,
+            x.elem_dtype,
+            x.block_size,
+            x.orig_dtype,
+            x.kernel_preference,
+            x.act_quant_kwargs,
+            x.is_swizzled_scales,
+        ),
+    )
+
+
+@implements([aten.new_zeros.default])
+def mx_new_zeros(func, types, args, kwargs):
+    x = args[0]
+    size = args[1]
+    if len(size) != 2:
+        raise NotImplementedError(
+            f"MXTensor.new_zeros only supports 2D shapes, got {tuple(size)}"
+        )
+    rows, cols = int(size[0]), int(size[1])
+    if cols % x.block_size != 0:
+        raise ValueError(
+            f"MXTensor.new_zeros requires dim 1 ({cols}) to be divisible by block_size={x.block_size}"
+        )
+    device = kwargs.get("device", x.device) or x.device
+    qdata_size = (
+        tensor_size_hp_to_fp4x2(size, True)
+        if x.elem_dtype == torch.float4_e2m1fn_x2
+        else size
+    )
+    qdata_zeros = torch.zeros(qdata_size, dtype=x.qdata.dtype, device=device)
+    if x.is_swizzled_scales:
+        scale_m, scale_k = hp_data_dims_to_swizzled_scale_dims_mx(rows, cols)
+    else:
+        scale_m, scale_k = rows, cols // x.block_size
+    scale_zeros = torch.zeros(
+        (scale_m, scale_k), dtype=torch.uint8, device=device
+    ).view(torch.float8_e8m0fnu)
+    return MXTensor(
+        qdata_zeros,
+        scale_zeros,
+        x.elem_dtype,
+        x.block_size,
+        x.orig_dtype,
+        x.kernel_preference,
+        x.act_quant_kwargs,
+        x.is_swizzled_scales,
+    )
+
+
+@implements([aten.copy_.default])
+def mx_copy_(func, types, args, kwargs):
+    dst, src = args[0], args[1]
+    if not isinstance(dst, MXTensor) or not isinstance(src, MXTensor):
+        raise TypeError(
+            f"MXTensor.copy_ requires both dst and src to be MXTensor, got {type(dst)} and {type(src)}"
+        )
+    dst.qdata.copy_(src.qdata)
+    dst.scale.view(torch.uint8).copy_(src.scale.view(torch.uint8))
+    return dst
+
+
+@implements([aten.split.Tensor, aten.split_with_sizes.default])
+def mx_split(func, types, args, kwargs):
+    x = args[0]
+    split_arg = args[1]
+    dim = args[2] if len(args) > 2 else kwargs.get("dim", 0)
+    if dim < 0:
+        dim += x.ndim
+    total = x.shape[dim]
+    if func is aten.split.Tensor:
+        step = int(split_arg)
+        sizes = [min(step, total - start) for start in range(0, total, step)]
+        if total == 0:
+            sizes = [0]
+    else:
+        sizes = [int(s) for s in split_arg]
+    chunks = []
+    offset = 0
+    for length in sizes:
+        chunks.append(aten.slice.Tensor(x, dim, offset, offset + length, 1))
+        offset += length
+    return tuple(chunks)
 
 
 @implements([aten.slice.Tensor])

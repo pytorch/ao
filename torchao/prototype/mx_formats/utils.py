@@ -254,6 +254,15 @@ def _swizzle_aware_slice(
 
     M, K = x.shape[0], x.shape[1]
 
+    if (
+        not x.is_swizzled_scales
+        and not x.qdata.is_contiguous()
+        and x.qdata.t().is_contiguous()
+        and dim in (0, 1)
+    ):
+        d_t, s_t = _swizzle_aware_slice(x.t(), 1 - dim, start, end, step)
+        return d_t.contiguous().t(), s_t.contiguous().t()
+
     # The scale manipulations below assume a flattened scale. For now, we
     # flatten the scale, go through the calculations below, and then reshape
     # it back to the format which matches the shape of `qdata`.
@@ -272,34 +281,40 @@ def _swizzle_aware_slice(
             if end == sys.maxsize:
                 end = M
 
-            # Check if start/end align with 128-row boundaries
-            if start is not None and start % 128 != 0:
+            row_start = 0 if start is None else start
+            row_end = M if end is None or end >= M else end
+
+            if row_start % 128 == 0 and (row_end == M or row_end % 128 == 0):
+                # Calculate which row blocks to keep
+                start_block = row_start // 128
+                end_block = n_row_blocks if row_end >= M else row_end // 128
+
+                # The swizzled tensor has shape (n_row_blocks * n_col_blocks * 32 * 16,)
+                blocks_per_row = n_col_blocks
+                start_idx = start_block * blocks_per_row * elements_per_block
+                end_idx = (
+                    end_block * blocks_per_row * elements_per_block
+                    if end_block < n_row_blocks
+                    else None
+                )
+
+                sliced_scale = aten.slice.Tensor(
+                    x.scale.flatten(), 0, start_idx, end_idx, 1
+                )
+            elif x.block_size == 32 and row_start % 32 == 0 and row_end % 32 == 0:
+                plain_u8 = from_blocked(x.scale.view(torch.uint8), M, scale_cols)
+                sliced_u8 = aten.slice.Tensor(plain_u8, 0, row_start, row_end, 1)
+                sliced_scale = to_blocked(sliced_u8).view(x.scale.dtype)
+            elif start is not None and start % 128 != 0:
                 raise RuntimeError(
                     f"Row slicing of NVFP4Tensor with swizzled scales requires "
                     f"start index to be a multiple of 128, got {start}"
                 )
-            if end is not None and end != M and end % 128 != 0:
+            else:
                 raise RuntimeError(
                     f"Row slicing of NVFP4Tensor with swizzled scales requires "
                     f"end index to be a multiple of 128 or equal to tensor size {M}, got {end}"
                 )
-
-            # Calculate which row blocks to keep
-            start_block = 0 if start is None else start // 128
-            end_block = n_row_blocks if end is None or end >= M else end // 128
-
-            # The swizzled tensor has shape (n_row_blocks * n_col_blocks * 32 * 16,)
-            blocks_per_row = n_col_blocks
-            start_idx = start_block * blocks_per_row * elements_per_block
-            end_idx = (
-                end_block * blocks_per_row * elements_per_block
-                if end_block < n_row_blocks
-                else None
-            )
-
-            sliced_scale = aten.slice.Tensor(
-                x.scale.flatten(), 0, start_idx, end_idx, 1
-            )
             sliced_data = aten.slice.Tensor(x.qdata, 0, start, end, step)
 
         elif dim == 1:
@@ -321,7 +336,7 @@ def _swizzle_aware_slice(
                 )
 
             # TODO(future PR): use torch.float4_e2m1fn_x2 for nvfp4 and mxfp4
-            if x.qdata.dtype != torch.float8_e4m3fn:
+            if x.qdata.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
                 # Also check FP4 packing alignment
                 if start is not None and start % 2 != 0:
                     raise RuntimeError(
@@ -364,7 +379,7 @@ def _swizzle_aware_slice(
                 sliced_scale = torch.cat(slices_to_extract, dim=0)
 
             # Slice the data tensor
-            if x.qdata.dtype != torch.float8_e4m3fn:
+            if x.qdata.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
                 packed_start = None if start is None else start // 2
                 packed_end = None if end is None else end // 2
             else:
@@ -401,7 +416,7 @@ def _swizzle_aware_slice(
                 )
                 assert end % 2 == 0, f"End index {end} must be even for FP4 packing"
 
-            if x.qdata.dtype != torch.float8_e4m3fn:
+            if x.qdata.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
                 packed_start = None if start is None else start // 2
                 packed_end = None if end is None else end // 2
             else:
@@ -421,7 +436,7 @@ def _swizzle_aware_slice(
 
     # reshape at the end
     sliced_M = sliced_data.shape[0]
-    if x.qdata.dtype == torch.float8_e4m3fn:
+    if x.qdata.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
         sliced_K = sliced_data.shape[1]
     else:
         # multiply by 2 to convert from bytes to num_elements

@@ -14,6 +14,7 @@ from torchao.prototype.moe_training.config import (
     MXFP8TrainingOpConfig,
     TrainingOpBaseConfig,
 )
+from torchao.prototype.mx_formats.fsdp_utils import WeightWithDynamicMXFP8CastTensor
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -111,7 +112,31 @@ def _swap_params(
                     and param_name != target_parameter_name
                 ):
                     continue
-                if not isinstance(param.data, TrainingWeightWrapperBaseTensor):
+                if (
+                    isinstance(config, MXFP8TrainingOpConfig)
+                    and config.enable_fsdp_mxfp8_all_gather
+                    and param.ndim == 2
+                ):
+                    if not isinstance(param.data, WeightWithDynamicMXFP8CastTensor):
+                        new_param = nn.Parameter(
+                            WeightWithDynamicMXFP8CastTensor(
+                                param.detach(),
+                                scaling_mode=config.scale_calculation_mode,
+                                kernel_preference=config.kernel_preference,
+                                wgrad_with_hp=config.wgrad_with_hp,
+                                all_gather_both_orientations=config.fsdp_all_gather_both_orientations,
+                            ),
+                            requires_grad=param.requires_grad,
+                        )
+                        setattr(module, param_name, new_param)
+                        logger.info(
+                            f"Swapped {cur_fqn}.{param_name} to WeightWithDynamicMXFP8CastTensor"
+                        )
+                    else:
+                        param.data._all_gather_both_orientations = (
+                            config.fsdp_all_gather_both_orientations
+                        )
+                elif not isinstance(param.data, TrainingWeightWrapperBaseTensor):
                     new_param = nn.Parameter(
                         tensor_cls(param.data, config),
                         requires_grad=param.requires_grad,
