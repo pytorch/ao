@@ -11,11 +11,11 @@ import unittest
 import torch
 import torch._export
 from torch.fx import Node
-from torch.testing._internal.common_quantization import QuantizationTestCase
 from torch.testing._internal.common_utils import IS_WINDOWS, run_tests
 
 from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
 from torchao.quantization.pt2e.quantizer import QuantizationAnnotation, Quantizer
+from torchao.testing.pt2e._common_quantization import QuantizationTestCase
 from torchao.testing.pt2e._xnnpack_quantizer import (
     get_symmetric_quantization_config,
 )

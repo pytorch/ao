@@ -7,15 +7,11 @@
 
 # mypy: allow-untyped-defs
 import copy
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from typing import Any, Optional, Union
 
 import torch
 from torch._subclasses import FakeTensor
-from torch.ao.quantization import QConfigMapping
-from torch.ao.quantization.fx.custom_config import PrepareCustomConfig
-from torch.ao.quantization.fx.prepare import _insert_obs_or_fq, _save_state
-from torch.ao.quantization.qconfig import QConfigAny
 from torch.fx import Graph, GraphModule, Node
 from torch.fx.node import Argument
 
@@ -40,12 +36,21 @@ from torchao.quantization.pt2e.quantizer import (
     SharedQuantizationSpec,
 )
 from torchao.quantization.pt2e.quantizer.quantizer import Q_ANNOTATION_KEY
+from torchao.quantization.pt2e.utils import get_new_attr_name_with_prefix
 from torchao.utils import _assert_and_get_unique_device
 
 # TODO: make pt2e folder private?
 __all__ = [
     "prepare",
 ]
+
+
+@dataclass
+class _ObservedGraphModuleAttrs:
+    """State saved in model.meta["_observed_graph_module_attrs"] by prepare and
+    consumed by convert"""
+
+    node_name_to_scope: dict[str, tuple[str, type]]
 
 
 def _is_activation_post_process_node(
@@ -452,10 +457,34 @@ def _is_mutable_buffer_arg(
     )
 
 
+def _insert_obs_or_fq(
+    node: Node,
+    obs_or_fq: ObserverOrFakeQuantize,
+    model: torch.nn.Module,
+    named_modules: dict[str, torch.nn.Module],
+    graph: Graph,
+    model_device: Optional[torch.device] = None,
+) -> Node:
+    """
+    Attaches `obs_or_fq` to `model`, and creates a node which calls
+    `obs_or_fq` on the output of `node`.
+    """
+    if model_device is None:
+        model_device = _assert_and_get_unique_device(model)
+    if model_device:
+        obs_or_fq.to(model_device)
+    obs_or_fq_name = get_new_attr_name_with_prefix("activation_post_process_")(model)
+    setattr(model, obs_or_fq_name, obs_or_fq)
+    named_modules[obs_or_fq_name] = obs_or_fq
+    with graph.inserting_after(node):
+        new_obs = graph.create_node("call_module", obs_or_fq_name, (node,), {})
+    return new_obs
+
+
 def _maybe_insert_input_observer_for_arg_or_kwarg(
     node: Union[Node, Any],
     arg: Argument,
-    qconfig: QConfigAny,
+    qconfig: Any,
     model: torch.nn.Module,
     named_modules: dict[str, torch.nn.Module],
     obs_or_fq_map: dict[EdgeOrNode, ObserverOrFakeQuantize],
@@ -538,16 +567,15 @@ def _maybe_insert_input_observer_for_arg_or_kwarg(
             return maybe_obs_node
 
     assert isinstance(model.graph, Graph)
-    # TODO: pass in model_device here after https://github.com/pytorch/pytorch/pull/159901
     new_arg = _insert_obs_or_fq(
-        arg, input_edge_obs_or_fq, model, named_modules, model.graph
+        arg, input_edge_obs_or_fq, model, named_modules, model.graph, model_device
     )
     return new_arg
 
 
 def _maybe_insert_input_observers_for_node(
     node: Node,
-    qconfig: QConfigAny,
+    qconfig: Any,
     model: torch.nn.Module,
     named_modules: dict[str, torch.nn.Module],
     obs_or_fq_map: dict[EdgeOrNode, ObserverOrFakeQuantize],
@@ -618,9 +646,8 @@ def _maybe_insert_output_observer_for_node(
 ) -> Optional[Node]:
     if node in obs_or_fq_map:
         output_act_obs_or_fq = obs_or_fq_map[node]
-        # TODO: pass in model_device here after https://github.com/pytorch/pytorch/pull/159901
         new_output = _insert_obs_or_fq(
-            node, output_act_obs_or_fq, model, named_modules, graph
+            node, output_act_obs_or_fq, model, named_modules, graph, model_device
         )
         # propagate numeric debug handle from original node to observer/fake_quant node
         if (
@@ -737,14 +764,7 @@ def prepare(
 
     model = GraphModule(model, model.graph)
 
-    _save_state(
-        model,
-        {},  # node_name_to_qconfig
-        node_name_to_scope,
-        PrepareCustomConfig(),
-        {},  # equalization_node_name_to_qconfig
-        QConfigMapping(),
-        is_qat,
-        set(),  # observed_node_names
+    model.meta["_observed_graph_module_attrs"] = _ObservedGraphModuleAttrs(
+        node_name_to_scope
     )
     return model

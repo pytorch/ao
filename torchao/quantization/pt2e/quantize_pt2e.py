@@ -26,7 +26,7 @@ from torchao.quantization.pt2e.utils import (
 )
 
 from .constant_fold import constant_fold
-from .convert import _convert_to_reference_decomposed_fx
+from .convert import convert
 from .prepare import prepare
 from .reference_representation_rewrite import reference_representation_rewrite
 
@@ -413,43 +413,6 @@ def _quant_node_constraint(n: Node) -> bool:
     return n.op == "call_function" and n.target in _QUANT_OPS
 
 
-def _is_torchao_prepared_do_not_use_outside_this_file(model):
-    from torchao.quantization.pt2e.fake_quantize import (
-        FakeQuantize as torchao_FakeQuantize,
-    )
-    from torchao.quantization.pt2e.observer import (
-        AffineQuantizedObserverBase as torchao_AffineQuantizedObserverBase,
-    )
-    from torchao.quantization.pt2e.observer import ObserverBase as torchao_ObserverBase
-
-    is_torch_ao_prepared = False
-    is_torchao_prepared = False
-    for _, m in model.named_modules():
-        if (
-            isinstance(m, torch.ao.quantization.fake_quantize.FakeQuantize)
-            or isinstance(m, torch.ao.quantization.observer.ObserverBase)
-            or isinstance(m, torch.ao.quantization.observer.AffineQuantizedObserverBase)
-        ):
-            is_torch_ao_prepared = True
-        if (
-            isinstance(m, torchao_FakeQuantize)
-            or isinstance(m, torchao_ObserverBase)
-            or isinstance(m, torchao_AffineQuantizedObserverBase)
-        ):
-            is_torchao_prepared = True
-
-    if is_torch_ao_prepared:
-        assert not is_torchao_prepared, (
-            "Cannot be prepared using both torch.ao and torchao"
-        )
-    if is_torchao_prepared:
-        assert not is_torch_ao_prepared, (
-            "Cannot be prepared using both torch.ao and torchao"
-        )
-
-    return is_torchao_prepared
-
-
 def convert_pt2e(
     model: GraphModule,
     use_reference_representation: bool = False,
@@ -525,7 +488,7 @@ def convert_pt2e(
                 fold_quantize_into_mutable_buffers=fold_quantize_into_mutable_buffers,
             )
             setattr(model, while_loop_body_fn_node.target, converted_while_loop_body_fn)
-    model = _convert_to_reference_decomposed_fx(model)
+    model = convert(model)
     model = _fold_conv_bn_qat(model)
 
     pm = PassManager([DuplicateDQPass()])

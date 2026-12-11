@@ -4,6 +4,7 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
 import warnings
 from typing import Any
 
@@ -50,9 +51,13 @@ def _fake_quantize_per_token(
     quant_min: int,
     quant_max: int,
 ) -> torch.Tensor:
-    from torch.ao.quantization.fx._decomposed import _per_token_quant_qparam_dim_check
-
-    _per_token_quant_qparam_dim_check(input, scales, zero_points)
+    num_tokens = math.prod(input.shape[:-1])
+    if num_tokens != scales.numel():
+        raise AssertionError(f"num_tokens: {num_tokens} scales: {scales.size()}")
+    if num_tokens != zero_points.numel():
+        raise AssertionError(
+            f"num_tokens: {num_tokens} zero_points: {zero_points.size()}"
+        )
     block_size = _get_per_token_block_size(input)
     fq = _fake_quantize_affine(
         input,
