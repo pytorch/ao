@@ -1625,16 +1625,19 @@ def _choose_qparams_gguf(
     target_dtype: torch.dtype,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
-    There are two sets of qparams: quantized_block_scale, quantized_block_min and super_block_scale_scale and super_block_min_scale
-    the relationship is the following:
-    block_scale = quantized_block_scale * super_block_sclae
-    block_min = quantized_block_min * super_block_min
-    quantized_val = (float_val - block_min) / block_scale + quant_min
-    first we calculate block_scale and block_min
-    then we calculate super_block_scale_scale and super_block_min_scale
-    after that we can calculate quantized_block_scale and quantized_min_scale
-    the returned values are: super_block_scale_scale, super_block_min_scale, quantized_block_scale
-    and quantized_min_scale
+    Choose qparams for GGUF Q4_K quantization.
+
+    Each block of ``block_size[-1]`` elements is quantized as
+    ``float_val ~= block_scale * quantized_val - block_min`` with ``quantized_val``
+    in [0, 15]. ``block_min = -min(min(block), 0)`` is a non-negative offset.
+    ``block_scale`` and ``block_min`` are themselves quantized to 6-bit integers
+    in [0, 63] per super-block of 256 elements:
+    ``block_scale = super_block_scale_scale * quantized_block_scale`` and
+    ``block_min = super_block_min_scale * quantized_block_min``, where the two
+    super-block scales are rounded to fp16 precision, as in llama.cpp.
+
+    Returns super_block_scale_scale, super_block_min_scale (in ``input.dtype``),
+    and quantized_block_scale, quantized_block_min (uint8 with values in [0, 63]).
     """
     dtype = input.dtype
 
@@ -1647,10 +1650,10 @@ def _choose_qparams_gguf(
     max_val = torch.amax(input, dim=reduction_dims, keepdim=False)
     quant_max = 15
     quant_min = 0
-    # asymmetric quant to fully utilize the range
-    block_scale = max_val / (float(quant_max - quant_min) / 2)
+    # asymmetric quant to fully utilize the range, the range always includes 0
+    min_val = torch.clamp(min_val, max=0)
     block_scale = (max_val - min_val) / float(quant_max - quant_min)
-    block_min = min_val
+    block_min = -min_val
 
     # 2. get super_block_scale_scale and super_block_min_scale
     assert _GGUF_QK_K % block_size[-1] == 0
@@ -1665,40 +1668,41 @@ def _choose_qparams_gguf(
     for i in reduction_dims:
         shape_after_reduction[i] = 1
 
-    block_scale_absmax = torch.amax(
-        torch.abs(block_scale), dim=reduction_dims, keepdim=False
-    )
-    block_min_absmax = torch.amax(
-        torch.abs(block_min), dim=reduction_dims, keepdim=False
-    )
+    block_scale_max = torch.amax(block_scale, dim=reduction_dims, keepdim=False)
+    block_min_max = torch.amax(block_min, dim=reduction_dims, keepdim=False)
 
-    # 2. get super_block_scale_scale and super_block_min_scale
     # TODO: make this configurable
     # we also quantize the quantization parameters (scale and min) for each block to 6 bit
     # for Q4_K
     qparam_quant_max = 2**6 - 1
     qparam_quant_min = 0
-    super_block_scale_scale = block_scale_absmax / float(
-        qparam_quant_max - qparam_quant_min
+    # super-block scales are stored as fp16 in Q4_K
+    super_block_scale_scale = (block_scale_max / float(qparam_quant_max)).to(
+        torch.float16
     )
-    super_block_min_scale = block_min_absmax / float(
-        qparam_quant_max - qparam_quant_min
+    super_block_min_scale = (block_min_max / float(qparam_quant_max)).to(torch.float16)
+    super_block_scale_scale_view = super_block_scale_scale.float().view(
+        shape_after_reduction
     )
-    super_block_scale_scale_view = super_block_scale_scale.view(shape_after_reduction)
-    super_block_min_scale_view = super_block_min_scale.view(shape_after_reduction)
+    super_block_min_scale_view = super_block_min_scale.float().view(
+        shape_after_reduction
+    )
 
-    # 3. quantize block scale and min are stored in 6 bits using super_block_scale_scale and super_block_min_scale
-    quantized_block_scale = torch.clamp(
-        block_scale / super_block_scale_scale_view, qparam_quant_min, qparam_quant_max
-    )
-    quantized_block_min = torch.clamp(
-        block_min / super_block_min_scale_view, qparam_quant_min, qparam_quant_max
-    )
+    # 3. quantize block scale and min to 6 bit integers using
+    # super_block_scale_scale and super_block_min_scale
+    def _quantize_qparam(val, scale):
+        inv_scale = torch.where(scale > 0, 1.0 / scale, torch.zeros_like(scale))
+        return torch.clamp(
+            torch.round(val.float() * inv_scale), qparam_quant_min, qparam_quant_max
+        ).to(torch.uint8)
+
+    quantized_block_scale = _quantize_qparam(block_scale, super_block_scale_scale_view)
+    quantized_block_min = _quantize_qparam(block_min, super_block_min_scale_view)
     return (
         super_block_scale_scale.to(dtype),
         super_block_min_scale.to(dtype),
-        quantized_block_scale.to(dtype),
-        quantized_block_min.to(dtype),
+        quantized_block_scale,
+        quantized_block_min,
     )
 
 
@@ -1758,8 +1762,11 @@ def _quantize_gguf(
     # step 3: quantization with the unquantized block_scale and block_min
     block_scale = block_scale.view(block_qparam_shape_after_reduction)
     block_min = block_min.view(block_qparam_shape_after_reduction)
-    int_data = (input - block_min) / block_scale
-    int_data = int_data.view(original_shape)
+    inv_block_scale = torch.where(
+        block_scale > 0, 1.0 / block_scale, torch.zeros_like(block_scale)
+    )
+    int_data = torch.clamp(torch.round((input + block_min) * inv_block_scale), 0, 15)
+    int_data = int_data.to(torch.uint8).view(original_shape)
 
     return int_data
 
@@ -1819,7 +1826,7 @@ def _dequantize_gguf(
     # step 3. dequantize with block_scale and block_min
     block_scale = block_scale.view(block_qparam_shape_after_reduction)
     block_min = block_min.view(block_qparam_shape_after_reduction)
-    dequant = input * block_scale + block_min
+    dequant = input * block_scale - block_min
     dequant = dequant.view(original_shape)
     if output_dtype is not None:
         dequant = dequant.to(output_dtype)
