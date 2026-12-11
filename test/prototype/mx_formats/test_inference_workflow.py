@@ -18,10 +18,11 @@ from torchao.prototype.mx_formats.inference_workflow import (
     NVFP4DynamicActivationNVFP4WeightConfig,
     NVFP4WeightOnlyConfig,
 )
+from torchao.prototype.mx_formats.mx_tensor import MXTensor
 from torchao.prototype.mx_formats.nvfp4_tensor import NVFP4Tensor
 from torchao.quantization import quantize_
 from torchao.quantization.quantize_.common import KernelPreference
-from torchao.quantization.utils import compute_error
+from torchao.quantization.utils import _quantization_type, compute_error
 from torchao.testing.utils import TorchAOIntegrationTestCase, skip_if_rocm
 from torchao.utils import (
     is_ROCM,
@@ -527,4 +528,28 @@ def test_bmm_nvfp4():
 
     y = model(x)
     y_sqnr = compute_error(y_ref, y)
+    assert y_sqnr > 15.0
+
+
+def test_mxfp8_inference_extra_repr_golden():
+    """Repr check for the `_mx_inference_linear_transform` extra_repr patch site."""
+    torch.manual_seed(0)
+    m = nn.Linear(64, 128, bias=True, dtype=torch.bfloat16)
+    x = torch.randn(2, 64, dtype=torch.bfloat16)
+    y_ref = m(x).detach().clone()
+
+    quantize_(
+        m,
+        config=MXDynamicActivationMXWeightConfig(
+            kernel_preference=KernelPreference.EMULATED,
+            swizzled_type=SwizzleType.NO_SWIZZLE,
+        ),
+    )
+
+    assert isinstance(m.weight, MXTensor)
+    assert repr(m) == (
+        f"Linear(in_features=64, out_features=128, bias=True, "
+        f"weight={_quantization_type(m.weight)})"
+    )
+    y_sqnr = compute_error(y_ref, m(x))
     assert y_sqnr > 15.0
