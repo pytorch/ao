@@ -30,6 +30,7 @@ from .quant_api import (
     Int8WeightOnlyConfig,
     IntxWeightOnlyConfig,
     ModuleFqnToConfig,
+    dequantize_weight_,
     fqn_matches_fqn_config,
     intx_quantization_aware_training,
     quantize_,
@@ -67,6 +68,7 @@ AOPerModuleConfig = ModuleFqnToConfig
 __all__ = [
     # top level API
     "quantize_",
+    "dequantize_weight_",
     "intx_quantization_aware_training",
     "fqn_matches_fqn_config",
     "swap_conv2d_1x1_to_linear",
