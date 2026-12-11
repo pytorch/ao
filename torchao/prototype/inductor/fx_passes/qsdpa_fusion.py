@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import functools
+import inspect
 import itertools
 
 import torch
@@ -48,9 +49,26 @@ def _is_valid_qsdpa_pattern():
     return fn
 
 
+def _qsdpa_output_metadata(*args, **kwargs):
+    # The lowering returns a contiguous (B, S, H, D) tensor like the query.
+    return torch.empty_like(kwargs["query"], memory_format=torch.contiguous_format)
+
+
+# torch >= 2.14 FakeTensorUpdater needs this to refresh the lowering node's
+# metadata when a later pass (e.g. concat linear fusion) changes its inputs.
+_lowering_metadata_kwargs = (
+    {"output_metadata_fn": _qsdpa_output_metadata}
+    if "output_metadata_fn" in inspect.signature(register_lowering_pattern).parameters
+    else {}
+)
+
+
 def _register_qsdpa_pattern(pattern, custom_pass_dict):
     @register_lowering_pattern(
-        pattern, extra_check=_is_valid_qsdpa_pattern(), pass_dict=custom_pass_dict
+        pattern,
+        extra_check=_is_valid_qsdpa_pattern(),
+        pass_dict=custom_pass_dict,
+        **_lowering_metadata_kwargs,
     )
     def qsdpa(match: Match, *args, **kwargs):
         def get_scale(name):
