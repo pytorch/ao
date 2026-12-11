@@ -352,6 +352,88 @@ def test_grouped_weight_quant_supports_compile_fullgraph(
     assert compiled_frame_counter.frame_count == 1
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not is_sm_at_least_90(),
+    reason="DeepGEMM FP8 kernels require CUDA SM90+",
+)
+def test_grouped_weight_quant_large_tensor_int64_indexing():
+    from torchao.prototype.blockwise_fp8_training.grouped_weight_quant import (
+        triton_fp8_blockwise_weight_quant_grouped_dgrad_rhs,
+        triton_fp8_blockwise_weight_quant_grouped_forward_rhs,
+    )
+
+    torch.cuda.empty_cache()
+    if torch.cuda.mem_get_info()[0] < 10 * 1024**3:
+        pytest.skip("Requires at least 10 GiB of free CUDA memory")
+
+    # 130 * 4096 * 4096 = 2,181,038,080 > 2^31 (signed int32 wraps at expert 128).
+    E, K, N = 130, 4096, 4096
+    block_size = 128
+    fp8_max = torch.finfo(e4m3_dtype).max
+    expected_q_byte = torch.tensor(fp8_max, dtype=e4m3_dtype, device="cuda").view(
+        torch.uint8
+    )
+    checked_experts = (0, 127, 128, 129)
+
+    def _expected_reciprocal_scale(expert_idx: int) -> float:
+        scale = torch.tensor(fp8_max / float(expert_idx + 1), dtype=torch.float64).to(
+            torch.float32
+        )
+        return (torch.tensor(1.0, dtype=torch.float32) / scale).item()
+
+    weight = weight_t = q_fwd = s_fwd = q_dgrad = s_dgrad = None
+    try:
+        weight = torch.empty((E, N, K), dtype=torch.bfloat16, device="cuda")
+        expert_values = torch.arange(
+            1, E + 1, dtype=torch.bfloat16, device="cuda"
+        ).view(E, 1, 1)
+        weight.copy_(expert_values)
+        weight_t = weight.transpose(-2, -1)
+        assert weight_t.stride(-2) == 1
+
+        q_fwd, s_fwd = triton_fp8_blockwise_weight_quant_grouped_forward_rhs(
+            weight_t, block_size=block_size, dtype=e4m3_dtype
+        )
+        assert q_fwd.shape == (E, N, K)
+        assert q_fwd.dtype == e4m3_dtype
+        assert s_fwd.shape == (E, N // block_size, K // block_size)
+        assert s_fwd.dtype == torch.float32
+        for expert in checked_experts:
+            assert torch.equal(
+                q_fwd[expert].view(torch.uint8), expected_q_byte.expand(N, K)
+            )
+            torch.testing.assert_close(
+                s_fwd[expert],
+                torch.full_like(s_fwd[expert], _expected_reciprocal_scale(expert)),
+                rtol=0,
+                atol=0,
+            )
+
+        # Free forward outputs before dgrad to keep peak VRAM around ~6.1 GiB.
+        q_fwd = s_fwd = None
+
+        q_dgrad, s_dgrad = triton_fp8_blockwise_weight_quant_grouped_dgrad_rhs(
+            weight_t, block_size=block_size, dtype=e4m3_dtype
+        )
+        assert q_dgrad.shape == (E, K, N)
+        assert q_dgrad.dtype == e4m3_dtype
+        assert s_dgrad.shape == (E, K // block_size, N // block_size)
+        assert s_dgrad.dtype == torch.float32
+        for expert in checked_experts:
+            assert torch.equal(
+                q_dgrad[expert].view(torch.uint8), expected_q_byte.expand(K, N)
+            )
+            torch.testing.assert_close(
+                s_dgrad[expert],
+                torch.full_like(s_dgrad[expert], _expected_reciprocal_scale(expert)),
+                rtol=0,
+                atol=0,
+            )
+    finally:
+        del weight, weight_t, q_fwd, s_fwd, q_dgrad, s_dgrad
+        torch.cuda.empty_cache()
+
+
 def test_deepgemm_k_grouped_activation_quant_fake_contract_tracks_valid_tokens():
     from torchao.prototype.blockwise_fp8_training.deepgemm_quant import (
         triton_fp8_blockwise_act_quant_k_grouped_deepgemm,
