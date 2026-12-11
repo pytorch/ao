@@ -401,6 +401,19 @@ def _(func, types, args, kwargs):
     # and remaining blocks have size 4.  This cannot be represented
     # with the metadata we store in an IntxUnpackedToInt8Tensor, which requires uniform blocking
 
+    dim_size = self.shape[dim]
+    if start is None:
+        start = 0
+    elif start < 0:
+        start += dim_size
+    start = max(0, min(start, dim_size))
+
+    if end is None:
+        end = dim_size
+    elif end < 0:
+        end += dim_size
+    end = max(start, min(end, dim_size))
+
     assert start % self.block_size[dim] == 0, (
         f"slice args are incompatible with blocking: start={start} must be divisible by block_size[dim]={self.block_size[dim]}"
     )
@@ -419,8 +432,12 @@ def _(func, types, args, kwargs):
     for i in range(qdata.ndim):
         assert scale.shape[i] == zero_point.shape[i]
         n_blocks = scale.shape[i]
-        assert qdata.shape[i] % n_blocks == 0
-        new_block_size.append(qdata.shape[i] // n_blocks)
+        if n_blocks == 0:
+            assert qdata.shape[i] == 0
+            new_block_size.append(self.block_size[i])
+        else:
+            assert qdata.shape[i] % n_blocks == 0
+            new_block_size.append(qdata.shape[i] // n_blocks)
     new_block_size = tuple(new_block_size)
 
     new = IntxUnpackedToInt8Tensor(
