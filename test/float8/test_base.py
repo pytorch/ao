@@ -8,6 +8,7 @@ import itertools
 import random
 import re
 import unittest
+from typing import Optional
 
 import pytest
 import torch
@@ -42,6 +43,7 @@ from torchao.float8.float8_utils import (
     fp8_tensor_statistics,
     tensor_to_scale,
 )
+from torchao.float8.fsdp_utils import WeightWithDynamicFloat8CastTensor
 from torchao.testing.training.test_utils import get_test_float8_linear_config
 from torchao.testing.utils import skip_if_rocm
 from torchao.utils import (
@@ -850,6 +852,228 @@ class TestFloat8LinearUtils(unittest.TestCase):
             )
             (zero_cnt, max_cnt) = fp8_tensor_statistics(fp8_over_underflow, lp_dtype)
             self.assertEqual((zero_cnt, max_cnt), (tensor_len, tensor_len))
+
+
+class TestWeightWithDynamicFloat8CastTensor(unittest.TestCase):
+    def _make_weight(
+        self,
+        dtype: torch.dtype = torch.bfloat16,
+        precomputed_scale: Optional[torch.Tensor] = None,
+        device: str = "cpu",
+    ) -> WeightWithDynamicFloat8CastTensor:
+        tensor = torch.randn(8, 8, dtype=dtype, device=device)
+        return WeightWithDynamicFloat8CastTensor(
+            tensor,
+            LinearMMConfig(),
+            e4m3_dtype,
+            precomputed_scale=precomputed_scale,
+        )
+
+    def test_flatten_unflatten_roundtrip(self):
+        for scale in [
+            torch.tensor(2.5, dtype=torch.float32),
+            torch.tensor(0.0, dtype=torch.float32),
+            None,
+        ]:
+            w = self._make_weight(precomputed_scale=scale)
+            inner_names, ctx = w.__tensor_flatten__()
+            if scale is not None:
+                self.assertEqual(inner_names, ["_tensor", "_precomputed_scale"])
+            else:
+                self.assertEqual(inner_names, ["_tensor"])
+            inner_tensors = {name: getattr(w, name) for name in inner_names}
+            rebuilt = WeightWithDynamicFloat8CastTensor.__tensor_unflatten__(
+                inner_tensors, ctx, w.size(), w.stride()
+            )
+            self.assertIsInstance(rebuilt, WeightWithDynamicFloat8CastTensor)
+            torch.testing.assert_close(rebuilt._tensor, w._tensor, rtol=0, atol=0)
+            if scale is not None:
+                self.assertIsNotNone(rebuilt._precomputed_scale)
+                torch.testing.assert_close(
+                    rebuilt._precomputed_scale, scale, rtol=0, atol=0
+                )
+            else:
+                self.assertIsNone(rebuilt._precomputed_scale)
+
+    def test_fake_tensor_flatten_unflatten(self):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        scale = torch.tensor(3.25, dtype=torch.float32)
+        w = self._make_weight(precomputed_scale=scale)
+        with FakeTensorMode() as fake_mode:
+            fw = fake_mode.from_tensor(w)
+            self.assertIsInstance(fw, WeightWithDynamicFloat8CastTensor)
+            self.assertIsNotNone(fw._precomputed_scale)
+            inner_names, ctx = fw.__tensor_flatten__()
+            self.assertEqual(inner_names, ["_tensor", "_precomputed_scale"])
+            inner_tensors = {name: getattr(fw, name) for name in inner_names}
+            rebuilt = WeightWithDynamicFloat8CastTensor.__tensor_unflatten__(
+                inner_tensors, ctx, fw.size(), fw.stride()
+            )
+            self.assertIsNotNone(rebuilt._precomputed_scale)
+            self.assertEqual(rebuilt._precomputed_scale.dtype, torch.float32)
+
+    def test_flatten_zero_local_scalar_dense(self):
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        local_scalar_calls = 0
+
+        class _CountLocalScalarMode(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                nonlocal local_scalar_calls
+                if func == torch.ops.aten._local_scalar_dense.default:
+                    local_scalar_calls += 1
+                return func(*args, **(kwargs or {}))
+
+        w = self._make_weight(precomputed_scale=torch.tensor(1.5, dtype=torch.float32))
+        with _CountLocalScalarMode():
+            inner_names, _ = w.__tensor_flatten__()
+        self.assertEqual(inner_names, ["_tensor", "_precomputed_scale"])
+        self.assertEqual(local_scalar_calls, 0)
+
+    def test_dispatch_preserve_and_drop_matrix(self):
+        scale = torch.tensor(4.5, dtype=torch.float32)
+        w = self._make_weight(dtype=torch.bfloat16, precomputed_scale=scale)
+
+        # detach: preserves scale with aliasing semantics and clears requires_grad
+        w_req = WeightWithDynamicFloat8CastTensor(
+            torch.randn(8, 8, dtype=torch.bfloat16, requires_grad=True),
+            LinearMMConfig(),
+            e4m3_dtype,
+            precomputed_scale=scale.detach().clone().requires_grad_(True),
+        )
+        w_detach = w_req.detach()
+        self.assertIsInstance(w_detach, WeightWithDynamicFloat8CastTensor)
+        self.assertFalse(w_detach.requires_grad)
+        self.assertFalse(w_detach._tensor.requires_grad)
+        self.assertIsNotNone(w_detach._precomputed_scale)
+        self.assertFalse(w_detach._precomputed_scale.requires_grad)
+        self.assertEqual(
+            w_detach._precomputed_scale.data_ptr(),
+            w_req._precomputed_scale.data_ptr(),
+        )
+        torch.testing.assert_close(w_detach._precomputed_scale, scale, rtol=0, atol=0)
+
+        # None scale stays None across preserved ops
+        w_none = self._make_weight(dtype=torch.bfloat16, precomputed_scale=None)
+        self.assertIsNone(w_none.detach()._precomputed_scale)
+        self.assertIsNone(w_none.clone()._precomputed_scale)
+        self.assertIsNone(w_none.view(-1)._precomputed_scale)
+        self.assertIsNone(
+            torch.ops.aten._to_copy.default(
+                w_none, dtype=torch.bfloat16
+            )._precomputed_scale
+        )
+
+        # clone: preserves scale with non-aliasing semantics
+        w_clone = w.clone()
+        self.assertIsInstance(w_clone, WeightWithDynamicFloat8CastTensor)
+        self.assertIsNotNone(w_clone._precomputed_scale)
+        self.assertNotEqual(
+            w_clone._precomputed_scale.data_ptr(), w._precomputed_scale.data_ptr()
+        )
+        torch.testing.assert_close(w_clone._precomputed_scale, scale, rtol=0, atol=0)
+
+        # view: preserves scale with aliasing semantics
+        w_view = w.view(-1)
+        self.assertIsInstance(w_view, WeightWithDynamicFloat8CastTensor)
+        self.assertIsNotNone(w_view._precomputed_scale)
+        self.assertEqual(
+            w_view._precomputed_scale.data_ptr(), w._precomputed_scale.data_ptr()
+        )
+        torch.testing.assert_close(w_view._precomputed_scale, scale, rtol=0, atol=0)
+
+        # _to_copy with same dtype (or device-only): preserves float32 scale dtype
+        w_same_dtype = torch.ops.aten._to_copy.default(
+            w, dtype=torch.bfloat16, non_blocking=True
+        )
+        self.assertIsInstance(w_same_dtype, WeightWithDynamicFloat8CastTensor)
+        self.assertIsNotNone(w_same_dtype._precomputed_scale)
+        self.assertEqual(w_same_dtype._precomputed_scale.dtype, torch.float32)
+        torch.testing.assert_close(
+            w_same_dtype._precomputed_scale, scale, rtol=0, atol=0
+        )
+
+        w_device_only = torch.ops.aten._to_copy.default(
+            w, device=torch.device("cpu"), non_blocking=True
+        )
+        self.assertIsInstance(w_device_only, WeightWithDynamicFloat8CastTensor)
+        self.assertIsNotNone(w_device_only._precomputed_scale)
+        self.assertEqual(w_device_only._precomputed_scale.dtype, torch.float32)
+        torch.testing.assert_close(
+            w_device_only._precomputed_scale, scale, rtol=0, atol=0
+        )
+
+        # _to_copy changing dtype: must drop stale scale
+        w_cast = w.to(dtype=torch.float32)
+        self.assertIsInstance(w_cast, WeightWithDynamicFloat8CastTensor)
+        self.assertIsNone(w_cast._precomputed_scale)
+
+        # Non-value-preserving / partial / structural ops: must drop scale
+        self.assertIsNone(w[:4]._precomputed_scale)
+        for chunk in torch.split(w, 4, dim=0):
+            self.assertIsInstance(chunk, WeightWithDynamicFloat8CastTensor)
+            self.assertIsNone(chunk._precomputed_scale)
+        self.assertIsNone(torch.empty_like(w)._precomputed_scale)
+        self.assertIsNone(w.new_zeros((8, 8))._precomputed_scale)
+        self.assertIsNone(torch.as_strided(w, (4, 8), w.stride())._precomputed_scale)
+        dst = torch.empty_like(w)
+        copied = dst.copy_(w)
+        self.assertIsInstance(copied, WeightWithDynamicFloat8CastTensor)
+        self.assertIsNone(copied._precomputed_scale)
+
+        if torch.cuda.is_available():
+            w_pinned = w.pin_memory()
+            self.assertIsInstance(w_pinned, WeightWithDynamicFloat8CastTensor)
+            self.assertIsNotNone(w_pinned._precomputed_scale)
+            self.assertTrue(w_pinned._precomputed_scale.is_pinned())
+            self.assertEqual(w_pinned._precomputed_scale.dtype, torch.float32)
+            torch.testing.assert_close(
+                w_pinned._precomputed_scale, scale, rtol=0, atol=0
+            )
+            w_cuda = w_pinned.to(device="cuda", non_blocking=True)
+            self.assertIsInstance(w_cuda, WeightWithDynamicFloat8CastTensor)
+            self.assertIsNotNone(w_cuda._precomputed_scale)
+            self.assertEqual(w_cuda._precomputed_scale.device.type, "cuda")
+            self.assertEqual(w_cuda._precomputed_scale.dtype, torch.float32)
+            torch.testing.assert_close(
+                w_cuda._precomputed_scale.cpu(), scale, rtol=0, atol=0
+            )
+
+    def test_compile_aot_eager_with_precomputed_scale(self):
+        torch._dynamo.reset()
+        scale = torch.tensor(2.25, dtype=torch.float32)
+        w = self._make_weight(dtype=torch.bfloat16, precomputed_scale=scale)
+
+        def fn(x):
+            x_d = x.detach()
+            x_c = x_d.clone()
+            x_v = x_c.view(-1)
+            x_t = torch.ops.aten._to_copy.default(
+                x_v, dtype=torch.bfloat16, non_blocking=True
+            )
+            return x_t
+
+        compiled_fn = torch.compile(fn, backend="aot_eager", fullgraph=True)
+        out = compiled_fn(w)
+        self.assertIsInstance(out, WeightWithDynamicFloat8CastTensor)
+        self.assertIsNotNone(out._precomputed_scale)
+        self.assertEqual(out._precomputed_scale.dtype, torch.float32)
+        torch.testing.assert_close(out._precomputed_scale, scale, rtol=0, atol=0)
+
+        # Compiled Adam.step() with _precomputed_scale set on parameter
+        param = nn.Parameter(
+            self._make_weight(
+                dtype=torch.float32,
+                precomputed_scale=torch.tensor(3.0, dtype=torch.float32),
+            )
+        )
+        param.grad = torch.ones_like(param._tensor)
+        optim = torch.optim.Adam([param], lr=1e-2)
+        compiled_step = torch.compile(optim.step, backend="aot_eager")
+        before_data = param._tensor.clone()
+        compiled_step()
+        self.assertFalse(torch.equal(param._tensor, before_data))
 
 
 if __name__ == "__main__":

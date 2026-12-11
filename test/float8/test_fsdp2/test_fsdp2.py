@@ -14,8 +14,14 @@ import torch
 import torch._dynamo.testing
 import torch.distributed as dist
 import torch.nn as nn
-from torch.distributed._composable.fsdp import MixedPrecisionPolicy, fully_shard
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.distributed._composable.fsdp import (
+    CPUOffloadPolicy,
+    MixedPrecisionPolicy,
+    fully_shard,
+)
 from torch.distributed._tensor import DTensor, init_device_mesh
+from torch.distributed.device_mesh import DeviceMesh
 from torch.testing._internal.common_cuda import TEST_CUDA
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
@@ -30,6 +36,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     Transformer,
     TransformerBlock,
 )
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from torchao.float8.config import (
     CastConfig,
@@ -37,10 +44,14 @@ from torchao.float8.config import (
     ScalingType,
     e4m3_dtype,
 )
+from torchao.float8.float8_linear import Float8Linear
 from torchao.float8.float8_linear_utils import convert_to_float8_training
 from torchao.float8.float8_scaling_utils import hp_tensor_to_float8_dynamic
 from torchao.float8.float8_training_tensor import GemmInputRole
-from torchao.float8.fsdp_utils import WeightWithDynamicFloat8CastTensor
+from torchao.float8.fsdp_utils import (
+    WeightWithDynamicFloat8CastTensor,
+    precompute_float8_dynamic_scale_for_fsdp,
+)
 from torchao.testing.training.fsdp2_utils import (
     check_parity_bf16_mp,
     check_parity_no_mp,
@@ -319,6 +330,110 @@ class TestFloat8MultiProcess(FSDPTest, TestFloat8Common):
     def _get_curr_active_memory_mb(self) -> int:
         mem_stats = torch.cuda.memory_stats()
         return round(mem_stats["active_bytes.all.current"] / 1e6)
+
+    @skip_if_lt_x_gpu(2)
+    def test_cpu_offload_preserves_precomputed_scale_and_fake_tensor(self):
+        """
+        Tests that CPUOffloadPolicy preserves `_precomputed_scale` across
+        `.to(self.device, non_blocking=True)` in `FSDPParam.all_gather_inputs`
+        (avoiding fallback per-layer `all_reduce`s) and that live sharded FSDP2
+        `DTensor` params with `_precomputed_scale` roundtrip cleanly through
+        `FakeTensorMode` and `__tensor_flatten__` / `__tensor_unflatten__`.
+        """
+        all_reduce_ops = {
+            torch.ops._c10d_functional.all_reduce.default,
+            torch.ops._c10d_functional.all_reduce_.default,
+            torch.ops.c10d.allreduce_.default,
+        }
+
+        class _CountOpsMode(TorchDispatchMode):
+            def __init__(self, target_ops):
+                self.target_ops = target_ops
+                self.count = 0
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if func in self.target_ops:
+                    self.count += 1
+                return func(*args, **(kwargs or {}))
+
+        hybrid_pg = dist.new_group(backend="cpu:gloo,cuda:nccl")
+        mesh = DeviceMesh.from_group(hybrid_pg, "cuda")
+        config = Float8LinearConfig(enable_fsdp_float8_all_gather=True)
+
+        base_module = self.init_multi_module().to(torch.bfloat16)
+        ref_module = copy.deepcopy(base_module)
+        offload_module = copy.deepcopy(base_module)
+
+        convert_to_float8_training(ref_module, config=config)
+        for mlp in ref_module:
+            fully_shard(mlp, mesh=mesh)
+        fully_shard(ref_module, mesh=mesh)
+        precompute_float8_dynamic_scale_for_fsdp(ref_module)
+
+        convert_to_float8_training(offload_module, config=config)
+        for mlp in offload_module:
+            fully_shard(mlp, mesh=mesh, offload_policy=CPUOffloadPolicy())
+        fully_shard(offload_module, mesh=mesh, offload_policy=CPUOffloadPolicy())
+        precompute_float8_dynamic_scale_for_fsdp(offload_module)
+
+        local_inp = self.get_local_inp(dtype=torch.bfloat16)
+
+        with _CountOpsMode(all_reduce_ops) as ref_counter:
+            ref_out = ref_module(local_inp)
+        self.assertEqual(ref_counter.count, 0)
+
+        with _CountOpsMode(all_reduce_ops) as offload_counter:
+            offload_out = offload_module(local_inp)
+        self.assertEqual(
+            offload_counter.count,
+            0,
+            "CPUOffloadPolicy dropped _precomputed_scale during H2D copy and fell back to per-layer all_reduce",
+        )
+        self.assertEqual(offload_out, ref_out)
+
+        # Verify FakeTensorMode + flatten/unflatten + zero _local_scalar_dense on live FSDP2 params
+        local_scalar_ops = {torch.ops.aten._local_scalar_dense.default}
+        for model in (ref_module, offload_module):
+            checked = 0
+            for m in model.modules():
+                if not isinstance(m, Float8Linear):
+                    continue
+                self.assertIsInstance(m.weight, DTensor)
+                local_w = m.weight._local_tensor
+                self.assertIsInstance(local_w, WeightWithDynamicFloat8CastTensor)
+                self.assertIsNotNone(local_w._precomputed_scale)
+                self.assertEqual(local_w._precomputed_scale.dtype, torch.float32)
+
+                with _CountOpsMode(local_scalar_ops) as scalar_counter:
+                    inner_names, ctx = local_w.__tensor_flatten__()
+                self.assertEqual(scalar_counter.count, 0)
+                self.assertEqual(inner_names, ["_tensor", "_precomputed_scale"])
+                rebuilt = WeightWithDynamicFloat8CastTensor.__tensor_unflatten__(
+                    {name: getattr(local_w, name) for name in inner_names},
+                    ctx,
+                    local_w.size(),
+                    local_w.stride(),
+                )
+                self.assertIsNotNone(rebuilt._precomputed_scale)
+                self.assertEqual(rebuilt._precomputed_scale, local_w._precomputed_scale)
+
+                with FakeTensorMode() as fake_mode:
+                    fake_dtensor = fake_mode.from_tensor(m.weight)
+                    self.assertIsInstance(fake_dtensor, DTensor)
+                    fake_local = fake_dtensor._local_tensor
+                    self.assertIsInstance(fake_local, WeightWithDynamicFloat8CastTensor)
+                    self.assertIsNotNone(fake_local._precomputed_scale)
+                    f_names, f_ctx = fake_local.__tensor_flatten__()
+                    self.assertEqual(f_names, ["_tensor", "_precomputed_scale"])
+                    f_rebuilt = WeightWithDynamicFloat8CastTensor.__tensor_unflatten__(
+                        {name: getattr(fake_local, name) for name in f_names},
+                        f_ctx,
+                        fake_local.size(),
+                        fake_local.stride(),
+                    )
+                    self.assertIsNotNone(f_rebuilt._precomputed_scale)
+                checked += 1
+            self.assertGreater(checked, 0)
 
 
 class Test2DParallelMultiThread(FSDPTestMultiThread, TestFloat8Common):
