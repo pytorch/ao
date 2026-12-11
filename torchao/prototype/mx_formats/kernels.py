@@ -433,6 +433,420 @@ if has_triton_package():
 
         return scale_tensor.new_empty((padded_rows, padded_cols))
 
+    def _get_mxfp4_quant_autotune_configs():
+        return [
+            triton.Config(
+                {"ROW_TILE_SIZE": row_tile, "COL_TILE_SIZE": col_tile},
+                num_warps=num_warps,
+            )
+            for row_tile in (32, 64, 128)
+            for col_tile in (128, 256)
+            for num_warps in (4, 8)
+        ]
+
+    @triton.jit
+    def _triton_mxfp4_calculate_scale(
+        x_f32,
+        axis: tl.constexpr,
+        SCALING_MODE: tl.constexpr,
+    ):
+        """
+        Calculate E8M0 scale and FP32 reciprocal scale for MXFP4 (E2M1),
+        matching TorchAO's ``to_mx`` ``rceil`` and ``floor`` modes.
+        """
+        FP32_MANTISSA_BITS: tl.constexpr = 23
+        F4_E2M1_MAX: tl.constexpr = 6.0
+        F4_E2M1_MAX_POW2: tl.constexpr = 2
+
+        is_nan = x_f32 != x_f32
+        has_nan = tl.max(is_nan.to(tl.int32), axis=axis) > 0
+        max_abs = tl.max(tl.abs(x_f32), axis=axis)
+        max_abs_u32 = max_abs.to(tl.uint32, bitcast=True)
+        is_finite = (~has_nan) & ((max_abs_u32 & 0x7F800000) != 0x7F800000)
+
+        if SCALING_MODE == "rceil":
+            descale = max_abs * (1.0 / F4_E2M1_MAX)
+            descale_u32 = descale.to(tl.uint32, bitcast=True)
+            # Normal numbers: round up to next power of 2 when mantissa != 0.
+            # Subnormals (exp == 0): <= 2^-127 maps to biased exp 0 (2^-127);
+            # (2^-127, 2^-126) maps to biased exp 1 (2^-126).
+            normal_exp = ((descale_u32 + 0x007FFFFF) >> FP32_MANTISSA_BITS).to(tl.int32)
+            subnormal_exp = tl.where(descale_u32 > 0x00400000, 1, 0).to(tl.int32)
+            scale_e8m0_i32 = tl.where(
+                (descale_u32 & 0x7F800000) == 0,
+                subnormal_exp,
+                normal_exp,
+            )
+            # Saturate finite values to max finite E8M0 (254 = 2^127) and
+            # reserve 255 for NaN/Inf, matching _f32_to_e8m0_rceil.
+            scale_e8m0 = tl.where(
+                is_finite,
+                tl.minimum(scale_e8m0_i32, 254).to(tl.uint8),
+                255,
+            )
+        else:
+            tl.static_assert(SCALING_MODE == "floor")
+            extracted_pow2 = ((max_abs_u32 >> FP32_MANTISSA_BITS) & 0xFF).to(
+                tl.int32
+            ) - 127
+            scale_e8m0_unbiased = extracted_pow2 - F4_E2M1_MAX_POW2
+            scale_e8m0_unbiased = tl.maximum(-127, tl.minimum(scale_e8m0_unbiased, 128))
+            scale_e8m0 = tl.where(
+                is_finite,
+                (scale_e8m0_unbiased + 127).to(tl.uint8),
+                255,
+            )
+
+        descale_fp = tl.where(
+            scale_e8m0 == 255,
+            float("nan"),
+            tl.where(
+                scale_e8m0 == 254,
+                2.0**-127,
+                ((254 - scale_e8m0.to(tl.int32)) << FP32_MANTISSA_BITS).to(
+                    tl.float32, bitcast=True
+                ),
+            ),
+        )
+        return descale_fp, scale_e8m0
+
+    @triton.jit
+    def _triton_f32_to_e2m1_packed(
+        x_f32,
+        ROW_TILE_SIZE: tl.constexpr,
+        COL_TILE_SIZE: tl.constexpr,
+    ):
+        """
+        Convert a (ROW_TILE_SIZE, COL_TILE_SIZE) float32 tensor to packed
+        FP4 E2M1 uint8 (ROW_TILE_SIZE, COL_TILE_SIZE // 2) using IEEE RTNE,
+        adapted from Triton's mxfp downcast kernel.
+        """
+        x_u32 = x_f32.to(tl.uint32, bitcast=True)
+        signs = x_u32 & 0x80000000
+        exponents = (x_u32 >> 23) & 0xFF
+        mantissas_orig = x_u32 & 0x7FFFFF
+
+        E8_BIAS: tl.constexpr = 127
+        E2_BIAS: tl.constexpr = 1
+        is_subnormal = exponents < E8_BIAS
+        adjusted_exponents = tl.minimum(
+            tl.maximum(E8_BIAS - (exponents.to(tl.int32) + 1), 0), 31
+        ).to(tl.uint32)
+        mantissas_pre = 0x400000 | (mantissas_orig >> 1)
+        mantissas = tl.where(
+            is_subnormal, mantissas_pre >> adjusted_exponents, mantissas_orig
+        )
+
+        exponents = tl.maximum(exponents, E8_BIAS - E2_BIAS) - (E8_BIAS - E2_BIAS)
+
+        m2bits = mantissas >> 21
+        lsb_keep = (m2bits >> 1) & 0x1
+        guard = m2bits & 0x1
+        bit0_dropped = (mantissas_orig & 0x1) != 0
+        one_u32 = tl.full((), 1, dtype=tl.uint32)
+        drop_mask = (one_u32 << adjusted_exponents) - 1
+        dropped_post = (mantissas_pre & drop_mask) != 0
+        sticky = (is_subnormal & (bit0_dropped | dropped_post)) | (
+            (mantissas & 0x1FFFFF) != 0
+        )
+        round_inc = (guard & (sticky.to(tl.uint32) | lsb_keep)).to(tl.uint32)
+        e2m1_tmp = tl.minimum((((exponents << 2) | m2bits) + round_inc) >> 1, 0x7)
+        e2m1_val = ((signs >> 28) | e2m1_tmp).to(tl.uint8)
+
+        e2m1_pairs = tl.reshape(e2m1_val, [ROW_TILE_SIZE, COL_TILE_SIZE // 2, 2])
+        evens, odds = tl.split(e2m1_pairs)
+        return evens | (odds << 4)
+
+    @triton.autotune(
+        configs=_get_mxfp4_quant_autotune_configs(),
+        key=["n_cols", "SCALE_BLOCK_SIZE"],
+    )
+    @triton.jit
+    def _to_mxfp4_dim0_kernel(
+        x_ptr,
+        output_ptr,
+        scale_ptr,
+        n_rows,
+        n_cols,
+        ROW_TILE_SIZE: tl.constexpr,
+        COL_TILE_SIZE: tl.constexpr,
+        SCALE_BLOCK_SIZE: tl.constexpr,
+        SCALING_MODE: tl.constexpr,
+    ):
+        """
+        Quantizes a high-precision tensor to MXFP4 across dim0 (rowwise,
+        1xSCALE_BLOCK_SIZE granularity), packing 2 FP4 E2M1 elements per uint8.
+        """
+        SCALE_BLOCKS_PER_COL_TILE: tl.constexpr = COL_TILE_SIZE // SCALE_BLOCK_SIZE
+        PACKED_COL_TILE_SIZE: tl.constexpr = COL_TILE_SIZE // 2
+
+        pid_row = tl.program_id(0).to(tl.int64)
+        pid_col = tl.program_id(1).to(tl.int64)
+
+        start_row = pid_row * ROW_TILE_SIZE
+        start_col = pid_col * COL_TILE_SIZE
+        row_offs = start_row + tl.arange(0, ROW_TILE_SIZE)[:, None].to(tl.int64)
+        col_offs = start_col + tl.arange(0, COL_TILE_SIZE)[None, :].to(tl.int64)
+
+        x_offsets = row_offs * n_cols + col_offs
+        x_mask = (row_offs < n_rows) & (col_offs < n_cols)
+        x_block = tl.load(x_ptr + x_offsets, mask=x_mask, other=0.0)
+
+        x_block_r = x_block.reshape(
+            ROW_TILE_SIZE * SCALE_BLOCKS_PER_COL_TILE, SCALE_BLOCK_SIZE
+        ).to(tl.float32)
+
+        descale_fp32_r, scale_e8m0_r = _triton_mxfp4_calculate_scale(
+            x_block_r,
+            axis=1,
+            SCALING_MODE=SCALING_MODE,
+        )
+        scaled_data_r = x_block_r * descale_fp32_r[:, None]
+        scaled_data_2d = scaled_data_r.reshape(ROW_TILE_SIZE, COL_TILE_SIZE)
+
+        packed_f4 = _triton_f32_to_e2m1_packed(
+            scaled_data_2d,
+            ROW_TILE_SIZE=ROW_TILE_SIZE,
+            COL_TILE_SIZE=COL_TILE_SIZE,
+        )
+
+        n_packed_cols = n_cols // 2
+        packed_col_offs = pid_col * PACKED_COL_TILE_SIZE + tl.arange(
+            0, PACKED_COL_TILE_SIZE
+        )[None, :].to(tl.int64)
+        packed_offsets = row_offs * n_packed_cols + packed_col_offs
+        packed_mask = (row_offs < n_rows) & (packed_col_offs < n_packed_cols)
+        tl.store(output_ptr + packed_offsets, packed_f4, mask=packed_mask)
+
+        scales_per_row = n_cols // SCALE_BLOCK_SIZE
+        scale_col_offs = pid_col * SCALE_BLOCKS_PER_COL_TILE + tl.arange(
+            0, SCALE_BLOCKS_PER_COL_TILE
+        )[None, :].to(tl.int64)
+        scale_offsets = row_offs * scales_per_row + scale_col_offs
+        scale_mask = (row_offs < n_rows) & (scale_col_offs < scales_per_row)
+        scale_e8m0_2d = scale_e8m0_r.reshape(ROW_TILE_SIZE, SCALE_BLOCKS_PER_COL_TILE)
+        tl.store(scale_ptr + scale_offsets, scale_e8m0_2d, mask=scale_mask)
+
+    @triton_op("torchao::triton_to_mxfp4_dim0", mutates_args={})
+    def triton_to_mxfp4_dim0(
+        x: torch.Tensor,
+        inner_block_size: int = 32,
+        scaling_mode: str = "rceil",
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Quantize `x` to MXFP4 across dim0 (rowwise) using a Triton kernel.
+
+        Returns `(qdata, scale)` where `qdata` is packed `uint8` (`K // 2` cols)
+        and `scale` is `torch.float8_e8m0fnu` (`K // inner_block_size` cols).
+        """
+        assert has_triton(), "needs triton"
+        assert x.is_contiguous(), "`x` must be contiguous"
+        assert inner_block_size == 32, (
+            f"only inner_block_size == 32 is supported, got {inner_block_size}"
+        )
+        assert x.dtype in (
+            torch.bfloat16,
+            torch.float32,
+        ), f"only bfloat16 and float32 inputs are supported, got {x.dtype}"
+        assert scaling_mode in (
+            "floor",
+            "rceil",
+        ), "only floor and rceil scaling modes are supported"
+
+        x_orig_shape = x.shape
+        x_2d = x.reshape(-1, x.shape[-1])
+        n_rows, n_cols = x_2d.shape
+        assert n_cols % inner_block_size == 0, (
+            "columns must be divisible by inner block size"
+        )
+
+        output = torch.empty((n_rows, n_cols // 2), dtype=torch.uint8, device=x.device)
+        scale = torch.empty(
+            (n_rows, n_cols // inner_block_size),
+            dtype=torch.uint8,
+            device=x.device,
+        )
+
+        grid = lambda META: (
+            triton.cdiv(n_rows, META["ROW_TILE_SIZE"]),
+            triton.cdiv(n_cols, META["COL_TILE_SIZE"]),
+        )
+        wrap_triton(_to_mxfp4_dim0_kernel)[grid](
+            x_ptr=x_2d,
+            output_ptr=output,
+            scale_ptr=scale,
+            n_rows=n_rows,
+            n_cols=n_cols,
+            SCALE_BLOCK_SIZE=inner_block_size,
+            SCALING_MODE=scaling_mode.lower(),
+        )
+
+        output = output.reshape(*x_orig_shape[:-1], n_cols // 2)
+        scale = scale.reshape(*x_orig_shape[:-1], scale.shape[-1])
+        return output, scale.view(torch.float8_e8m0fnu)
+
+    @triton.jit
+    def _triton_upcast_mxfp4_values(packed_u8, out_dtype: tl.constexpr):
+        """
+        Decode packed uint8 (2x FP4 E2M1 per byte) into `out_dtype`
+        (bfloat16, float16, or float32), adapted from Triton's mxfp upcast kernel.
+        """
+        intermediate_dtype: tl.constexpr = (
+            tl.bfloat16 if out_dtype == tl.float32 else out_dtype
+        )
+        dst_bias: tl.constexpr = 127 if intermediate_dtype == tl.bfloat16 else 15
+        dst_0p5: tl.constexpr = 0x3F00 if intermediate_dtype == tl.bfloat16 else 0x3800
+        dst_m_bits: tl.constexpr = 7 if intermediate_dtype == tl.bfloat16 else 10
+
+        em0 = packed_u8 & 0x07
+        em1 = packed_u8 & 0x70
+        x0 = (em0.to(tl.uint16) << (dst_m_bits - 1)) | (
+            (packed_u8 & 0x08).to(tl.uint16) << 12
+        )
+        x1 = (em1.to(tl.uint16) << (dst_m_bits - 5)) | (
+            (packed_u8 & 0x80).to(tl.uint16) << 8
+        )
+        x0 = tl.where((em0 & 0x06) != 0, x0 + ((dst_bias - 1) << dst_m_bits), x0)
+        x1 = tl.where((em1 & 0x60) != 0, x1 + ((dst_bias - 1) << dst_m_bits), x1)
+        x0 = tl.where(em0 == 0x01, dst_0p5 | (x0 & 0x8000), x0)
+        x1 = tl.where(em1 == 0x10, dst_0p5 | (x1 & 0x8000), x1)
+        dst_tensor = tl.interleave(x0, x1).to(intermediate_dtype, bitcast=True)
+        return dst_tensor.to(out_dtype)
+
+    @triton.autotune(
+        configs=_get_mxfp4_quant_autotune_configs(),
+        key=["n_cols", "SCALE_BLOCK_SIZE"],
+    )
+    @triton.jit
+    def _dequant_mxfp4_kernel(
+        f4_ptr,
+        scale_ptr,
+        out_ptr,
+        n_rows,
+        n_cols,
+        ROW_TILE_SIZE: tl.constexpr,
+        COL_TILE_SIZE: tl.constexpr,
+        SCALE_BLOCK_SIZE: tl.constexpr,
+        out_dtype: tl.constexpr,
+    ):
+        """
+        Dequantizes packed MXFP4 `uint8` data and `e8m0` scales rowwise to `out_dtype`.
+        """
+        SCALE_BLOCKS_PER_COL_TILE: tl.constexpr = COL_TILE_SIZE // SCALE_BLOCK_SIZE
+        PACKED_COL_TILE_SIZE: tl.constexpr = COL_TILE_SIZE // 2
+
+        pid_row = tl.program_id(0).to(tl.int64)
+        pid_col = tl.program_id(1).to(tl.int64)
+
+        row_offs = pid_row * ROW_TILE_SIZE + tl.arange(0, ROW_TILE_SIZE)[:, None].to(
+            tl.int64
+        )
+
+        n_packed_cols = n_cols // 2
+        packed_col_offs = pid_col * PACKED_COL_TILE_SIZE + tl.arange(
+            0, PACKED_COL_TILE_SIZE
+        )[None, :].to(tl.int64)
+        f4_offsets = row_offs * n_packed_cols + packed_col_offs
+        f4_mask = (row_offs < n_rows) & (packed_col_offs < n_packed_cols)
+        f4_packed = tl.load(f4_ptr + f4_offsets, mask=f4_mask, other=0)
+
+        vals_hp = _triton_upcast_mxfp4_values(f4_packed, out_dtype)
+
+        scales_per_row = n_cols // SCALE_BLOCK_SIZE
+        scale_col_offs = pid_col * SCALE_BLOCKS_PER_COL_TILE + tl.arange(
+            0, SCALE_BLOCKS_PER_COL_TILE
+        )[None, :].to(tl.int64)
+        scale_offsets = row_offs * scales_per_row + scale_col_offs
+        scale_mask = (row_offs < n_rows) & (scale_col_offs < scales_per_row)
+        scale_u8 = tl.load(scale_ptr + scale_offsets, mask=scale_mask, other=0)
+
+        scale_u32 = scale_u8.to(tl.uint32)
+        scale_bits = tl.where(
+            scale_u32 == 0xFF,
+            0x7FC00000,
+            tl.maximum(scale_u32 << 23, 0x00400000),
+        )
+        scale_hp = scale_bits.to(tl.float32, bitcast=True).to(out_dtype)
+
+        vals_r = vals_hp.reshape(
+            ROW_TILE_SIZE, SCALE_BLOCKS_PER_COL_TILE, SCALE_BLOCK_SIZE
+        )
+        out_2d = (vals_r * scale_hp[:, :, None]).reshape(ROW_TILE_SIZE, COL_TILE_SIZE)
+
+        out_col_offs = pid_col * COL_TILE_SIZE + tl.arange(0, COL_TILE_SIZE)[
+            None, :
+        ].to(tl.int64)
+        out_offsets = row_offs * n_cols + out_col_offs
+        out_mask = (row_offs < n_rows) & (out_col_offs < n_cols)
+        tl.store(out_ptr + out_offsets, out_2d, mask=out_mask)
+
+    @triton_op("torchao::triton_mxfp4_dequant_dim0", mutates_args={})
+    def triton_mxfp4_dequant_dim0(
+        f4_data: torch.Tensor,
+        e8m0_scales: torch.Tensor,
+        out_dtype: torch.dtype,
+        scale_block_size: int = 32,
+    ) -> torch.Tensor:
+        """
+        Dequantizes a packed MXFP4 tensor across dim0 (rowwise).
+
+        Args:
+            f4_data: Packed `uint8` (or `float4_e2m1fn_x2`) tensor of shape `(*, K // 2)`.
+            e8m0_scales: `float8_e8m0fnu` or `uint8` scales of shape `(*, K // scale_block_size)`.
+            out_dtype: Output dtype (`torch.bfloat16`, `torch.float16`, or `torch.float32`).
+            scale_block_size: MX scaling block size (must be 32).
+        """
+        assert has_triton(), "needs triton"
+        assert f4_data.is_contiguous(), "`f4_data` must be contiguous"
+        assert e8m0_scales.is_contiguous(), "`e8m0_scales` must be contiguous"
+        assert f4_data.dtype in (
+            torch.uint8,
+            torch.float4_e2m1fn_x2,
+        ), f"f4_data must be uint8 or float4_e2m1fn_x2, got {f4_data.dtype}"
+        assert scale_block_size == 32, (
+            f"only scale_block_size == 32 is supported, got {scale_block_size}"
+        )
+        assert out_dtype in (
+            torch.bfloat16,
+            torch.float16,
+            torch.float32,
+        ), f"unsupported out_dtype {out_dtype}"
+
+        orig_shape = f4_data.shape
+        out_shape = (*orig_shape[:-1], orig_shape[-1] * 2)
+        f4_2d = f4_data.view(torch.uint8).reshape(-1, orig_shape[-1])
+        scales_2d = e8m0_scales.view(torch.uint8).reshape(-1, e8m0_scales.shape[-1])
+        n_rows, n_packed_cols = f4_2d.shape
+        n_cols = n_packed_cols * 2
+        assert scales_2d.shape == (n_rows, n_cols // scale_block_size), (
+            f"expected scales shape {(n_rows, n_cols // scale_block_size)}, got {scales_2d.shape}"
+        )
+
+        out_buffer = torch.empty(
+            (n_rows, n_cols), dtype=out_dtype, device=f4_data.device
+        )
+        if out_dtype == torch.bfloat16:
+            out_dtype_tl = tl.bfloat16
+        elif out_dtype == torch.float16:
+            out_dtype_tl = tl.float16
+        else:
+            out_dtype_tl = tl.float32
+
+        grid = lambda META: (
+            triton.cdiv(n_rows, META["ROW_TILE_SIZE"]),
+            triton.cdiv(n_cols, META["COL_TILE_SIZE"]),
+        )
+        wrap_triton(_dequant_mxfp4_kernel)[grid](
+            f4_2d,
+            scales_2d,
+            out_buffer,
+            n_rows,
+            n_cols,
+            SCALE_BLOCK_SIZE=scale_block_size,
+            out_dtype=out_dtype_tl,
+        )
+        return out_buffer.reshape(out_shape)
+
 else:
 
     def triton_to_mxfp8_dim1_reference(
@@ -449,6 +863,21 @@ else:
         e8m0_scales: torch.Tensor,
         out_dtype: torch.dtype,
         inner_block_size=32,
+    ) -> torch.Tensor:
+        raise AssertionError("needs triton")
+
+    def triton_to_mxfp4_dim0(
+        x: torch.Tensor,
+        inner_block_size: int = 32,
+        scaling_mode: str = "rceil",
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        raise AssertionError("needs triton")
+
+    def triton_mxfp4_dequant_dim0(
+        f4_data: torch.Tensor,
+        e8m0_scales: torch.Tensor,
+        out_dtype: torch.dtype,
+        scale_block_size: int = 32,
     ) -> torch.Tensor:
         raise AssertionError("needs triton")
 
