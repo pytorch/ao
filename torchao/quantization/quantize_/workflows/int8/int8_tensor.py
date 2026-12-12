@@ -249,13 +249,17 @@ class Int8Tensor(TorchAOBaseTensor):
 
     def dequantize(self, output_dtype: Optional[torch.dtype] = None) -> torch.Tensor:
         """Dequantize int8 tensor to floating point"""
+        output_dtype = output_dtype if output_dtype is not None else self.dtype
+        if self.qdata.numel() == 0:
+            return self.qdata.to(output_dtype)
+
         return dequantize_affine(
             input=self.qdata,
             block_size=self.block_size,
             scale=self.scale,
             zero_point=self.zero_point,
             input_dtype=torch.int8,
-            output_dtype=output_dtype if output_dtype is not None else self.dtype,
+            output_dtype=output_dtype,
         )
 
 
@@ -379,8 +383,8 @@ def _(func, types, args, kwargs):
         end = self.shape[dim]
 
     sliced_qdata = aten.slice.Tensor(self.qdata, dim, start, end, step)
-    if self.scale.numel() == 1:
-        # Per-tensor quantization - scale doesn't change
+    if self.qdata.numel() == 0 or self.scale.numel() == 1:
+        # No scales to look up for empty data; a single scale is reused.
         sliced_scale = self.scale
     else:
         # Block-wise quantization - need to slice the scale appropriately
@@ -396,7 +400,7 @@ def _(func, types, args, kwargs):
     # Slice zero_point the same way as scale
     sliced_zero_point = None
     if self.zero_point is not None:
-        if self.zero_point.numel() == 1:
+        if self.qdata.numel() == 0 or self.zero_point.numel() == 1:
             sliced_zero_point = self.zero_point
         else:
             sliced_zero_point = _slice_scale_for_dimension(
