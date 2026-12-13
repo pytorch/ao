@@ -169,6 +169,23 @@ class AffineFakeQuantizeForwardTest(unittest.TestCase):
         self.assertFalse(torch.equal(x, y))
         self.assertEqual(x.shape, y.shape)
 
+    def test_forward_uint16(self):
+        fq = AffineFakeQuantize(
+            observer=AffineQuantizedMinMaxObserver,
+            mapping_type=MappingType.ASYMMETRIC,
+            target_dtype=torch.uint16,
+            granularity=PerTensor(),
+        )
+
+        x = torch.randn(10, 20)
+        y = fq(x)
+
+        scale, zero_point = fq.calculate_qparams()
+        expected = _fake_quantize_affine(
+            x, (10, 20), scale, zero_point, torch.uint16, 0, 2**16 - 1
+        )
+        torch.testing.assert_close(y, expected)
+
     def test_forward_fake_quant_disabled(self):
         """Test that input passes through unchanged when fake quant is disabled."""
         fq = AffineFakeQuantize(

@@ -537,6 +537,33 @@ class TestQuantPrimitives(unittest.TestCase):
         )
         self.assertTrue(torch.equal(dequantized, dequantized_ref))
 
+    def test_quantize_dequantize_tensor_asym_uint16(self):
+        input = torch.randn(10, 10)
+        block_size = (10, 10)
+        scale, zero_point = choose_qparams_affine(
+            input,
+            MappingType.ASYMMETRIC,
+            block_size,
+            torch.uint16,
+            eps=torch.finfo(torch.float32).eps,
+        )
+        quantized = quantize_affine(input, block_size, scale, zero_point, torch.uint16)
+        dequantized = dequantize_affine(
+            quantized, block_size, scale, zero_point, torch.uint16
+        )
+
+        quantized_ref = torch.ops.quantized_decomposed.quantize_per_tensor(
+            input, scale, zero_point, 0, 2**16 - 1, torch.uint16
+        )
+        dequantized_ref = torch.ops.quantized_decomposed.dequantize_per_tensor(
+            quantized_ref, scale, zero_point, 0, 2**16 - 1, torch.uint16
+        )
+        self.assertEqual(quantized.dtype, torch.uint16)
+        self.assertTrue(
+            torch.equal(quantized.to(torch.int32), quantized_ref.to(torch.int32))
+        )
+        self.assertTrue(torch.equal(dequantized, dequantized_ref))
+
     @unittest.skipIf(is_fbcode(), "broken in fbcode")
     def test_quantize_dequantize_channel_asym_4d(self):
         input = torch.randn(3, 3, 10, 10)
@@ -713,6 +740,47 @@ class TestQuantPrimitives(unittest.TestCase):
             )
 
             self.assertTrue(torch.equal(w_int4x8, w_int4x8_ref))
+
+    def test_groupwise_affine_quantize_tensor_from_qparams_zero_point_none(self):
+        # the local reference above only covers FLOAT and INT, so check
+        # ZeroPointDomain.NONE against a plain scale only quantize and a round
+        # trip through the dequantize helper. Both helpers need zeros=None here.
+        input = torch.randn(10, 256).bfloat16()
+        scales = torch.randn(10, 2).abs().clamp(min=1e-2).bfloat16()
+        n_bit = 4
+        groupsize = 128
+        quant_max = 2**n_bit - 1
+
+        w_int4x8 = groupwise_affine_quantize_tensor_from_qparams(
+            input, scales, None, n_bit, groupsize, ZeroPointDomain.NONE
+        )
+
+        grouped = input.reshape(input.shape[0], -1, groupsize)
+        grouped_scales = scales.reshape(scales.shape[0], -1, 1)
+        int_ref = (
+            torch.round(grouped * (1.0 / grouped_scales))
+            .clamp(0, quant_max)
+            .reshape_as(input)
+            .to(torch.int32)
+        )
+        w_int4x8_ref = int_ref
+        if (not (_is_device("cpu", input.device))) and (
+            not (_is_device("xpu", input.device))
+        ):
+            w_int4x8_ref = (int_ref[::, ::2] << 4 | int_ref[::, 1::2]).to(torch.uint8)
+        if _is_device("xpu", input.device):
+            w_int4x8_ref = (int_ref[::, 1::2] << 4 | int_ref[::, ::2]).to(torch.uint8)
+
+        self.assertTrue(torch.equal(w_int4x8, w_int4x8_ref))
+
+        w_bf16 = groupwise_affine_dequantize_tensor_from_qparams(
+            w_int4x8, scales, None, n_bit, groupsize, ZeroPointDomain.NONE
+        )
+        w_bf16_ref = (
+            int_ref.reshape(input.shape[0], -1, groupsize).bfloat16() * grouped_scales
+        ).reshape_as(input)
+
+        self.assertTrue(torch.equal(w_bf16, w_bf16_ref))
 
     def test_groupwise_affine_dequantize_tensor_from_qparams(self):
         input = torch.randint(0, 15, (10, 256), dtype=torch.int32)

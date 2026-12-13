@@ -10,8 +10,6 @@ import types
 import torch
 import torch.nn.functional as F
 
-from torchao.utils import _assert_and_get_unique_device
-
 __all__ = [
     "model_is_exported",
 ]
@@ -110,75 +108,29 @@ def _replace_batchnorm(m: torch.fx.GraphModule, train_to_eval: bool):
     the batchnorm behavior between the two modes, so here we need to rewrite the aten
     batchnorm patterns manually to achieve the same effect.
     """
-    # TODO(Leslie): This function still fails to support custom momentum and eps value.
-    # Enable this support in future updates.
+    from torch.fx.operator_schemas import normalize_function
 
-    # Avoid circular dependencies
-    from .utils import _get_aten_graph_module_for_pattern
-
-    # Needed to ensure subgraph matches are self-contained
     m.graph.eliminate_dead_code()
-    m.recompile()
 
-    def bn_train(
-        x: torch.Tensor,
-        bn_weight: torch.Tensor,
-        bn_bias: torch.Tensor,
-        bn_running_mean: torch.Tensor,
-        bn_running_var: torch.Tensor,
+    for node in m.graph.find_nodes(
+        op="call_function", target=torch.ops.aten.batch_norm.default
     ):
-        return F.batch_norm(
-            x, bn_running_mean, bn_running_var, bn_weight, bn_bias, training=True
+        normalized = normalize_function(
+            node.target, node.args, node.kwargs, normalize_to_only_use_kwargs=True
         )
+        if normalized is None:
+            raise RuntimeError(
+                f"Failed to normalize arguments for batch_norm node {node}"
+            )
+        kwargs = dict(normalized.kwargs)
+        # When running_mean and running_var are both None
+        # (track_running_stats=False), batch_norm always uses batch stats.
+        if kwargs["running_mean"] is None and kwargs["running_var"] is None:
+            continue
+        kwargs["training"] = not train_to_eval
+        node.args = tuple(kwargs[arg.name] for arg in node.target._schema.arguments)
+        node.kwargs = {}
 
-    def bn_eval(
-        x: torch.Tensor,
-        bn_weight: torch.Tensor,
-        bn_bias: torch.Tensor,
-        bn_running_mean: torch.Tensor,
-        bn_running_var: torch.Tensor,
-    ):
-        return F.batch_norm(
-            x, bn_running_mean, bn_running_var, bn_weight, bn_bias, training=False
-        )
-
-    example_inputs = (
-        torch.randn(1, 1, 3, 3),  # x
-        torch.randn(1),  # bn_weight
-        torch.randn(1),  # bn_bias
-        torch.randn(1),  # bn_running_mean
-        torch.randn(1),  # bn_running_var
-    )
-
-    device = _assert_and_get_unique_device(m)
-    is_cuda = device is not None and device.type == "cuda"
-    bn_train_aten = _get_aten_graph_module_for_pattern(
-        WrapperModule(bn_train),
-        example_inputs,
-        is_cuda,
-    )
-    bn_eval_aten = _get_aten_graph_module_for_pattern(
-        WrapperModule(bn_eval),
-        example_inputs,
-        is_cuda,
-    )
-
-    if train_to_eval:
-        match_pattern = bn_train_aten
-        replacement_pattern = bn_eval_aten
-    else:
-        match_pattern = bn_eval_aten
-        replacement_pattern = bn_train_aten
-
-    from torch.fx.subgraph_rewriter import replace_pattern_with_filters
-
-    replace_pattern_with_filters(
-        m,
-        match_pattern,
-        replacement_pattern,
-        match_filters=[],
-        ignore_literals=True,
-    )
     m.recompile()
 
 
@@ -228,18 +180,21 @@ def _allow_exported_model_train_eval(model: torch.fx.GraphModule):
     Note: This does not achieve the same effect as what `model.train()` and `model.eval()`
     does in eager models, but only provides an approximation. In particular, user code
     branching on `training` flag will not function correctly in general because the branch
-    is already specialized at export time. Additionally, other ops beyond dropout and batchnorm
-    that have different train/eval behavior will also not be converted properly.
+    is already specialized at export time. Similarly, `BatchNorm` with `momentum=None`
+    (cumulative moving average) relies on `num_batches_tracked` ops that are specialized
+    at export time and cannot be recreated when switching modes. Additionally, other ops
+    beyond dropout and batchnorm that have different train/eval behavior will also not be
+    converted properly.
     """
 
     def _train(self, mode: bool = True):
         if mode:
-            _move_exported_model_to_train(self)
+            return _move_exported_model_to_train(self)
         else:
-            _move_exported_model_to_eval(self)
+            return _move_exported_model_to_eval(self)
 
     def _eval(self):
-        _move_exported_model_to_eval(self)
+        return _move_exported_model_to_eval(self)
 
     model.train = types.MethodType(_train, model)  # type: ignore[method-assign]
     model.eval = types.MethodType(_eval, model)  # type: ignore[method-assign]
