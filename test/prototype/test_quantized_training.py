@@ -275,6 +275,55 @@ class TestQuantizedTraining(TestCase):
         assert snr(inputs_ref.grad, inputs_int8mp.grad) > 20
         assert snr(linear.weight.grad, linear_int8mp.weight.grad) > 20
 
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_scaled_int8_mm_single_row(self):
+        from torch.utils._triton import has_triton
+
+        if not has_triton():
+            self.skipTest("Triton not available")
+
+        from torchao.prototype.quantized_training.int8_mm import scaled_int8_mm
+
+        _reset()
+        device = "cuda"
+        B = torch.randint(-127, 128, (129, 257), device=device, dtype=torch.int8)
+        col_scale = torch.rand(257, device=device)
+
+        A1 = torch.randint(-127, 128, (1, 129), device=device, dtype=torch.int8)
+        row_scale_1 = torch.rand(1, device=device)
+        ref = (A1.float() @ B.float()) * row_scale_1.view(-1, 1) * col_scale.view(1, -1)
+
+        for rs_shape in ((1,), (1, 1), ()):
+            out = scaled_int8_mm(A1, B, row_scale_1.reshape(rs_shape), col_scale)
+            torch.testing.assert_close(out, ref)
+
+        # M = 1, N = 1
+        B1 = B[:, :1].contiguous()
+        col_scale_1 = torch.rand(1, device=device)
+        ref_11 = (
+            (A1.float() @ B1.float())
+            * row_scale_1.view(-1, 1)
+            * col_scale_1.view(1, -1)
+        )
+        for rs_shape in ((1,), (1, 1)):
+            for cs_shape in ((1,), (1, 1), ()):
+                out = scaled_int8_mm(
+                    A1,
+                    B1,
+                    row_scale_1.reshape(rs_shape),
+                    col_scale_1.reshape(cs_shape),
+                )
+                torch.testing.assert_close(out, ref_11)
+
+        # Mismatched row_scale shapes must still be rejected (including scalar for M > 1)
+        A2 = torch.randint(-127, 128, (2, 129), device=device, dtype=torch.int8)
+        for bad_shape in ((1,), (), (3,), (2, 2)):
+            with self.assertRaises(AssertionError):
+                scaled_int8_mm(A2, B, torch.rand(bad_shape, device=device), col_scale)
+        for bad_shape in ((2,), (2, 1)):
+            with self.assertRaises(AssertionError):
+                scaled_int8_mm(A1, B, torch.rand(bad_shape, device=device), col_scale)
+
     @pytest.mark.skip("Flaky on CI")
     @parametrize("compile", [False, True])
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
