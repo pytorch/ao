@@ -38,6 +38,7 @@ from torchao.prototype.mx_formats.kernels import (
     pack_uint4,
     triton_mxfp8_dequant_dim0,
     triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale,
+    triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale_out,
     triton_to_mxfp8_dim0,
     triton_to_mxfp8_dim1,
     triton_to_mxfp8_dim1_reference,
@@ -1187,3 +1188,142 @@ def test_triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale(M, K):
         f"swizzle_dim0_qdata_dim01_scale (dim-m): "
         f"sqnr={sqnr_m.item():.2f} dB below 15 dB"
     )
+
+
+@pytest.mark.skipif(not has_triton(), reason="unsupported without triton")
+@pytest.mark.skipif(
+    not is_sm_at_least_100() and not is_MI350(),
+    reason="mxfp8 requires CUDA capability 10.0 or greater or ROCm gfx950 or greater.",
+)
+@pytest.mark.parametrize("M", (64, 128, 256))
+@pytest.mark.parametrize("K", (64, 128, 256))
+def test_triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale_out(M, K):
+    torch.manual_seed(0)
+    x = torch.randn(M, K, dtype=torch.bfloat16, device="cuda")
+    qk_exp, sk_exp, sm_exp = triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale(x)
+
+    # Pre-fill with non-zero bytes to confirm real and padded slots are overwritten.
+    out_qk = torch.empty_like(qk_exp)
+    out_sk = torch.empty_like(sk_exp)
+    out_sm = torch.empty_like(sm_exp)
+    out_qk.view(torch.uint8).fill_(0x5A)
+    out_sk.view(torch.uint8).fill_(0xFF)
+    out_sm.view(torch.uint8).fill_(0xFF)
+    ptrs = (out_qk.data_ptr(), out_sk.data_ptr(), out_sm.data_ptr())
+
+    ret = triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale_out(
+        x, out_qk, out_sk, out_sm
+    )
+    assert ret is None
+    assert (out_qk.data_ptr(), out_sk.data_ptr(), out_sm.data_ptr()) == ptrs
+    assert torch.equal(out_qk.view(torch.uint8), qk_exp.view(torch.uint8))
+    assert torch.equal(out_sk.view(torch.uint8), sk_exp.view(torch.uint8))
+    assert torch.equal(out_sm.view(torch.uint8), sm_exp.view(torch.uint8))
+
+    qk_ref, sk_ref = _ref_mxfp8_32x32_swizzle_dim0(x)
+    _, sm_ref = _ref_mxfp8_32x32_swizzle_dim1(x)
+    assert torch.equal(out_qk.view(torch.uint8), qk_ref.view(torch.uint8))
+    assert torch.equal(out_sk.view(torch.uint8).reshape(-1), sk_ref)
+    assert torch.equal(out_sm.view(torch.uint8).reshape(-1), sm_ref)
+
+    # Refill the exact same output buffers with a new tensor.
+    x2 = torch.randn(M, K, dtype=torch.bfloat16, device="cuda") * 3.5
+    qk_exp2, sk_exp2, sm_exp2 = triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale(x2)
+    ret = triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale_out(
+        x2, out_qk, out_sk, out_sm
+    )
+    assert ret is None
+    assert (out_qk.data_ptr(), out_sk.data_ptr(), out_sm.data_ptr()) == ptrs
+    assert torch.equal(out_qk.view(torch.uint8), qk_exp2.view(torch.uint8))
+    assert torch.equal(out_sk.view(torch.uint8), sk_exp2.view(torch.uint8))
+    assert torch.equal(out_sm.view(torch.uint8), sm_exp2.view(torch.uint8))
+
+
+@pytest.mark.skipif(not has_triton(), reason="unsupported without triton")
+@pytest.mark.skipif(
+    not is_sm_at_least_100() and not is_MI350(),
+    reason="mxfp8 requires CUDA capability 10.0 or greater or ROCm gfx950 or greater.",
+)
+def test_triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale_out_compile():
+    torch.manual_seed(0)
+    x = torch.randn(128, 128, dtype=torch.bfloat16, device="cuda")
+    qk_exp, sk_exp, sm_exp = triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale(x)
+    out_qk = torch.empty_like(qk_exp)
+    out_sk = torch.empty_like(sk_exp)
+    out_sm = torch.empty_like(sm_exp)
+    out_qk.view(torch.uint8).fill_(0x5A)
+    out_sk.view(torch.uint8).fill_(0xFF)
+    out_sm.view(torch.uint8).fill_(0xFF)
+    ptrs = (out_qk.data_ptr(), out_sk.data_ptr(), out_sm.data_ptr())
+
+    @torch.compile(fullgraph=True)
+    def fn(inp, qk, sk, sm):
+        triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale_out(inp, qk, sk, sm)
+
+    fn(x, out_qk, out_sk, out_sm)
+    assert (out_qk.data_ptr(), out_sk.data_ptr(), out_sm.data_ptr()) == ptrs
+    assert torch.equal(out_qk.view(torch.uint8), qk_exp.view(torch.uint8))
+    assert torch.equal(out_sk.view(torch.uint8), sk_exp.view(torch.uint8))
+    assert torch.equal(out_sm.view(torch.uint8), sm_exp.view(torch.uint8))
+
+
+@pytest.mark.skipif(not has_triton(), reason="unsupported without triton")
+@pytest.mark.skipif(
+    not is_sm_at_least_100() and not is_MI350(),
+    reason="mxfp8 requires CUDA capability 10.0 or greater or ROCm gfx950 or greater.",
+)
+def test_triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale_out_validation():
+    x = torch.randn(64, 128, dtype=torch.bfloat16, device="cuda")
+    out_qk, out_sk, out_sm = triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale(x)
+
+    # Wrong shapes
+    with pytest.raises(AssertionError):
+        triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale_out(
+            x, torch.empty(128, 128, dtype=out_qk.dtype, device="cuda"), out_sk, out_sm
+        )
+    with pytest.raises(AssertionError):
+        triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale_out(
+            x, out_qk, torch.empty(2, 1, 32, 16, dtype=out_sk.dtype, device="cuda"), out_sm
+        )
+    with pytest.raises(AssertionError):
+        triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale_out(
+            x, out_qk, out_sk, torch.empty(2, 1, 32, 16, dtype=out_sm.dtype, device="cuda")
+        )
+
+    # Wrong dtypes
+    with pytest.raises(AssertionError):
+        triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale_out(
+            x, torch.empty_like(x), out_sk, out_sm
+        )
+    with pytest.raises(AssertionError):
+        triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale_out(
+            x, out_qk, out_sk.view(torch.uint8), out_sm
+        )
+    with pytest.raises(AssertionError):
+        triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale_out(
+            x, out_qk, out_sk, out_sm.view(torch.uint8)
+        )
+
+    # Wrong device
+    with pytest.raises(AssertionError):
+        triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale_out(
+            x, out_qk.cpu(), out_sk, out_sm
+        )
+
+    # Non-contiguous output
+    with pytest.raises(AssertionError):
+        triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale_out(
+            x,
+            torch.empty(128, 64, dtype=out_qk.dtype, device="cuda").t(),
+            out_sk,
+            out_sm,
+        )
+    with pytest.raises(AssertionError):
+        triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale_out(
+            x,
+            out_qk,
+            torch.empty(
+                out_sk.shape[0], out_sk.shape[1], 32, 32, dtype=out_sk.dtype, device="cuda"
+            )[..., ::2],
+            out_sm,
+        )

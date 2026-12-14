@@ -1444,6 +1444,45 @@ if _triton_kernels_defined:
         real_m = (offs_n[None, :] < N) & (col_m < (M // 32))
         tl.store(sm_ptr + flat_m, tl.where(real_m, b_exp_m, 0))
 
+    def _mxfp8_32x32_scale_shapes(
+        M: int, N: int
+    ) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
+        nrb_k = (M + 127) // 128
+        nrb_m = (N + 127) // 128
+        ncb_k = ((N // 32) + 3) // 4
+        ncb_m = ((M // 32) + 3) // 4
+        return (nrb_k, ncb_k, 32, 16), (nrb_m, ncb_m, 32, 16)
+
+    def _launch_mxfp8_32x32_qdata_dim01_scale_swizzle(
+        x: torch.Tensor,
+        yk: torch.Tensor,
+        sk_u8: torch.Tensor,
+        sm_u8: torch.Tensor,
+    ) -> None:
+        M, N = x.shape
+        nrb_k, ncb_k = sk_u8.shape[0], sk_u8.shape[1]
+        nrb_m, ncb_m = sm_u8.shape[0], sm_u8.shape[1]
+        mpad = nrb_k * 128
+        npad = nrb_m * 128
+        grid = lambda meta: (  # noqa: E731
+            triton.cdiv(mpad, meta["RB"] * 32),
+            triton.cdiv(npad, meta["BN"]),
+        )
+        wrap_triton(_mxfp8_32x32_qdata_dim01_scale_swizzle_kernel)[grid](
+            x,
+            yk,
+            sk_u8,
+            sm_u8,
+            M,
+            N,
+            x.stride(0),
+            x.stride(1),
+            yk.stride(0),
+            yk.stride(1),
+            ncb_k,
+            ncb_m,
+        )
+
     @triton_op(
         "torchao::triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale",
         mutates_args={},
@@ -1478,37 +1517,51 @@ if _triton_kernels_defined:
             "mxfp8_32x32_swizzle_dim0_qdata_dim01_scale kernel needs M%32==0 and N%32==0"
         )
         yk = torch.empty_like(x, dtype=torch.float8_e4m3fn)  # (M, N)
-        nrb_k = (M + 127) // 128
-        nrb_m = (N + 127) // 128
-        ncb_k = ((N // 32) + 3) // 4
-        ncb_m = ((M // 32) + 3) // 4
+        sk_shape, sm_shape = _mxfp8_32x32_scale_shapes(M, N)
         # torch.empty (not zeros): the kernel writes every slot of both padded grids itself.
-        sk = torch.empty(nrb_k, ncb_k, 32, 16, dtype=torch.uint8, device=x.device)
-        sm = torch.empty(nrb_m, ncb_m, 32, 16, dtype=torch.uint8, device=x.device)
-        mpad = nrb_k * 128
-        npad = nrb_m * 128
-        grid = lambda meta: (  # noqa: E731
-            triton.cdiv(mpad, meta["RB"] * 32),
-            triton.cdiv(npad, meta["BN"]),
-        )
-        wrap_triton(_mxfp8_32x32_qdata_dim01_scale_swizzle_kernel)[grid](
-            x,
-            yk,
-            sk,
-            sm,
-            M,
-            N,
-            x.stride(0),
-            x.stride(1),
-            yk.stride(0),
-            yk.stride(1),
-            ncb_k,
-            ncb_m,
-        )
+        sk = torch.empty(sk_shape, dtype=torch.uint8, device=x.device)
+        sm = torch.empty(sm_shape, dtype=torch.uint8, device=x.device)
+        _launch_mxfp8_32x32_qdata_dim01_scale_swizzle(x, yk, sk, sm)
         return (
             yk,
             sk.view(torch.float8_e8m0fnu),
             sm.view(torch.float8_e8m0fnu),
+        )
+
+    @triton_op(
+        "torchao::triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale_out",
+        mutates_args={"out_qk", "out_sk", "out_sm"},
+    )
+    def triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale_out(
+        x: torch.Tensor,
+        out_qk: torch.Tensor,
+        out_sk: torch.Tensor,
+        out_sm: torch.Tensor,
+    ) -> None:
+        """In-place variant writing into caller-owned ``(out_qk, out_sk, out_sm)`` buffers."""
+        if not _triton_kernels_available_on_device():
+            raise AssertionError("needs triton")
+        assert x.is_contiguous() and x.dim() == 2
+        M, N = x.shape
+        assert M % 32 == 0 and N % 32 == 0, (
+            "mxfp8_32x32_swizzle_dim0_qdata_dim01_scale_out kernel needs M%32==0 and N%32==0"
+        )
+        sk_shape, sm_shape = _mxfp8_32x32_scale_shapes(M, N)
+        assert out_qk.shape == (M, N) and out_qk.dtype == torch.float8_e4m3fn
+        assert out_sk.shape == sk_shape and out_sk.dtype == torch.float8_e8m0fnu
+        assert out_sm.shape == sm_shape and out_sm.dtype == torch.float8_e8m0fnu
+        assert (
+            out_qk.device == x.device
+            and out_sk.device == x.device
+            and out_sm.device == x.device
+        )
+        assert (
+            out_qk.is_contiguous()
+            and out_sk.is_contiguous()
+            and out_sm.is_contiguous()
+        )
+        _launch_mxfp8_32x32_qdata_dim01_scale_swizzle(
+            x, out_qk, out_sk.view(torch.uint8), out_sm.view(torch.uint8)
         )
 
 else:
@@ -1516,6 +1569,14 @@ else:
     def triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale(
         x: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        raise AssertionError("needs triton")
+
+    def triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale_out(
+        x: torch.Tensor,
+        out_qk: torch.Tensor,
+        out_sk: torch.Tensor,
+        out_sm: torch.Tensor,
+    ) -> None:
         raise AssertionError("needs triton")
 
 
