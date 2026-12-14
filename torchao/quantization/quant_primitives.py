@@ -1172,9 +1172,10 @@ def _fake_quantize_affine_cachemask(
     """
     if zero_point_domain is None:
         raise ValueError("Please use ZeroPointDomain.NONE instead of None")
-    elif zero_point_domain is None and zero_point is not None:
+    elif zero_point_domain is ZeroPointDomain.NONE and zero_point is not None:
         raise ValueError("zero_point should be None when zero_point_domain is NONE")
-    (q, dq) = _do_fake_quantize_affine(
+    quant_min, quant_max = _get_and_check_qmin_qmax(quant_dtype, quant_min, quant_max)
+    (_, dq) = _do_fake_quantize_affine(
         input,
         block_size,
         scale,
@@ -1184,7 +1185,33 @@ def _fake_quantize_affine_cachemask(
         quant_max,
         zero_point_domain,
     )
-    mask = torch.logical_and((q >= quant_min), (q <= quant_max))
+    with torch.no_grad():
+        shape_for_reduction, reduction_dims = _get_reduction_params(
+            block_size, input.size()
+        )
+        input_r = input.view(shape_for_reduction)
+        shape_after_reduction = list(shape_for_reduction)
+        for i in reduction_dims:
+            shape_after_reduction[i] = 1
+        scale_r = scale.view(shape_after_reduction)
+        zp_r = (
+            zero_point.view(shape_after_reduction)
+            if zero_point is not None and zero_point.numel() > 0
+            else None
+        )
+        if zero_point_domain == ZeroPointDomain.INT:
+            q_unclamped = torch.round(input_r * (1.0 / scale_r))
+            if zp_r is not None:
+                q_unclamped = q_unclamped + zp_r
+        elif zero_point_domain == ZeroPointDomain.FLOAT:
+            mid_point = (quant_max + quant_min + 1) / 2
+            min_val = zp_r - scale_r * mid_point
+            q_unclamped = torch.round((input_r - min_val) / scale_r)
+        else:
+            q_unclamped = torch.round(input_r * (1.0 / scale_r))
+        mask = torch.logical_and(
+            (q_unclamped >= quant_min), (q_unclamped <= quant_max)
+        ).view(input.shape)
     return (dq, mask)
 
 
