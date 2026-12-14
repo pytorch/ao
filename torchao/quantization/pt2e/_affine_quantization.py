@@ -49,6 +49,7 @@ TODO: maybe can replace this with call to torch.iinfo
 _DTYPE_TO_QVALUE_BOUNDS: dict[Union[torch.dtype, TorchAODType], tuple[int, int]] = {
     torch.uint8: (0, 255),
     torch.int8: (-128, 127),
+    torch.uint16: (0, 2**16 - 1),
     torch.int16: (-(2**15), 2**15 - 1),
     torch.int32: (-(2**31), 2**31 - 1),
 }
