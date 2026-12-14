@@ -249,10 +249,6 @@ def _nvfp4_inference_linear_transform(
     - None (default): Original dynamic quantization behavior
     """
     weight = getattr(module, parameter_name)
-    if weight.shape[-2] % 16 != 0 or weight.shape[-1] % 16 != 0:
-        raise RuntimeError(
-            f"NVFP4 only supports weight shape with last 2 dims divisible by 16, got {weight.shape}"
-        )
 
     step = config.step
     if step == QuantizationStep.PREPARE or step == "prepare":
@@ -284,6 +280,8 @@ def _nvfp4_inference_linear_transform(
             is_swizzled_scales=True,
             use_triton_kernel=False,  # Always use traditional construction for weights
             act_quant_kwargs=act_quant_kwargs,
+            pad_m_to=16,
+            pad_k_to=32,
         )
         quantized_weight.use_triton_kernel = config.use_triton_kernel
 
@@ -334,6 +332,8 @@ def _nvfp4_inference_linear_transform(
             is_swizzled_scales=True,
             use_triton_kernel=False,  # Always use traditional construction for weights
             act_quant_kwargs=act_quant_kwargs,
+            pad_m_to=16,
+            pad_k_to=32,
         )
         quantized_weight.use_triton_kernel = config.use_triton_kernel
         setattr(
@@ -382,10 +382,6 @@ def _nvfp4_weight_only_linear_transform(
     weight = module.weight
 
     assert len(weight.shape) == 2, "3D weights not yet supported in this workflow"
-    if weight.shape[-2] % 16 != 0 or weight.shape[-1] % 16 != 0:
-        raise RuntimeError(
-            f"NVFP4 only supports weight shape with last 2 dims divisible by 16, got {weight.shape}"
-        )
 
     per_tensor_scale = None
     if config.use_dynamic_per_tensor_scale:
@@ -397,6 +393,8 @@ def _nvfp4_weight_only_linear_transform(
         per_tensor_scale=per_tensor_scale,
         is_swizzled_scales=True,
         act_quant_kwargs=None,
+        pad_m_to=1,
+        pad_k_to=16,
     )
     # Set triton preference after construction
     module.weight = torch.nn.Parameter(quantized_weight, requires_grad=False)

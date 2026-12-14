@@ -252,7 +252,13 @@ def _swizzle_aware_slice(
     Output: sliced qdata and scale, does the right thing for unswizzled and swizzled scales
     """
 
-    M, K = x.shape[0], x.shape[1]
+    padded_shape = x._padded_shape() if hasattr(x, "_padded_shape") else x.shape
+    M, K = padded_shape[0], padded_shape[1]
+    orig_m, orig_k = x.shape[0], x.shape[1]
+    if dim == 0 and end is not None and end != sys.maxsize and end == orig_m:
+        end = M
+    if dim == 1 and end is not None and end != sys.maxsize and end == orig_k:
+        end = K
 
     # The scale manipulations below assume a flattened scale. For now, we
     # flatten the scale, go through the calculations below, and then reshape
