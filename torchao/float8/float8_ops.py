@@ -65,8 +65,12 @@ def addmm_float8_unwrapped(
         output_dtype = torch.bfloat16
 
     post_bias = None
-    if output_dtype == torch.float32:
-        # Bias is not supported by _scaled_mm when output is fp32
+    if (
+        output_dtype == torch.float32
+        or post_inverse_scale is not None
+        or (orig_dtype in (torch.float16, torch.float32) and is_rowwise_scaling)
+    ):
+        # Bias must be added after post_inverse_scale and/or after casting to orig_dtype
         post_bias = bias
         bias = None
 
@@ -83,11 +87,11 @@ def addmm_float8_unwrapped(
 
     if post_inverse_scale is not None:
         output *= post_inverse_scale
-    if post_bias is not None:
-        output += post_bias
 
     if orig_dtype in (torch.float16, torch.float32) and is_rowwise_scaling:
         output = output.to(orig_dtype)
+    if post_bias is not None:
+        output = output + post_bias
 
     return output
 
