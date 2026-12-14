@@ -13,10 +13,12 @@ from triton.testing import do_bench
 
 from torchao.prototype.mx_formats.config import ScaleCalculationMode
 from torchao.prototype.mx_formats.kernels import (
+    triton_mxfp4_dequant_dim0,
+    triton_to_mxfp4_dim0,
     triton_to_mxfp8_dim0,
     triton_to_mxfp8_dim1,
 )
-from torchao.prototype.mx_formats.mx_tensor import to_mx
+from torchao.prototype.mx_formats.mx_tensor import to_dtype, to_mx
 from torchao.prototype.mx_formats.nvfp4_tensor import NVFP4Tensor
 
 torch.manual_seed(0)
@@ -115,6 +117,11 @@ def run(
         "dim0_dim1",
         "dim0_mxfp8_floor",
         "dim0_mxfp4_floor",
+        "dim0_mxfp4_rceil",
+        "dim0_mxfp4_triton_floor",
+        "dim0_mxfp4_triton_rceil",
+        "dim0_mxfp4_dequant",
+        "dim0_mxfp4_triton_dequant",
         "dim0_mxfp8_rceil",
         "dim0_mxfp8_triton_floor",
         "dim0_mxfp8_triton_rceil",
@@ -248,6 +255,132 @@ def run(
         assert s_d0.dtype == torch.float8_e8m0fnu
         bytes_r = x.numel() * bytes_per_el_bf16
         bytes_w = (y_d0.numel() + s_d0.numel()) * bytes_per_el_fp8
+        bps = (bytes_r + bytes_w) / (time_us / 1e6)
+
+    elif mode == "dim0_mxfp4_rceil":
+        to_mx_dim0_reference_c = torch.compile(to_mx_dim0_reference)
+        y_d0, s_d0 = to_mx_dim0_reference_c(
+            x,
+            BLOCK_SIZE,
+            scaling_mode=ScaleCalculationMode.RCEIL,
+            target_dtype=torch.float4_e2m1fn_x2,
+        )
+
+        for _ in range(2):
+            __ = to_mx_dim0_reference_c(
+                x,
+                BLOCK_SIZE,
+                scaling_mode=ScaleCalculationMode.RCEIL,
+                target_dtype=torch.float4_e2m1fn_x2,
+            )
+        time_us = benchmark_cuda_function_in_microseconds(
+            lambda x, b: to_mx_dim0_reference_c(
+                x,
+                b,
+                scaling_mode=ScaleCalculationMode.RCEIL,
+                target_dtype=torch.float4_e2m1fn_x2,
+            ),
+            x,
+            BLOCK_SIZE,
+        )
+
+        assert y_d0.dtype == torch.uint8
+        assert s_d0.dtype == torch.float8_e8m0fnu
+        bytes_r = x.numel() * bytes_per_el_bf16
+        bytes_w = (y_d0.numel() + s_d0.numel()) * bytes_per_el_fp8
+        bps = (bytes_r + bytes_w) / (time_us / 1e6)
+
+    elif mode == "dim0_mxfp4_triton_floor":
+        y_d0, s_d0 = triton_to_mxfp4_dim0(
+            x, inner_block_size=BLOCK_SIZE, scaling_mode="floor"
+        )
+
+        for _ in range(2):
+            __ = triton_to_mxfp4_dim0(
+                x, inner_block_size=BLOCK_SIZE, scaling_mode="floor"
+            )
+        time_us = benchmark_cuda_function_in_microseconds(
+            lambda x, b: triton_to_mxfp4_dim0(
+                x, inner_block_size=b, scaling_mode="floor"
+            ),
+            x,
+            BLOCK_SIZE,
+        )
+        assert y_d0.dtype == torch.uint8
+        assert s_d0.dtype == torch.float8_e8m0fnu
+        bytes_r = x.numel() * bytes_per_el_bf16
+        bytes_w = (y_d0.numel() + s_d0.numel()) * bytes_per_el_fp8
+        bps = (bytes_r + bytes_w) / (time_us / 1e6)
+
+    elif mode == "dim0_mxfp4_triton_rceil":
+        y_d0, s_d0 = triton_to_mxfp4_dim0(
+            x, inner_block_size=BLOCK_SIZE, scaling_mode="rceil"
+        )
+
+        for _ in range(2):
+            __ = triton_to_mxfp4_dim0(
+                x, inner_block_size=BLOCK_SIZE, scaling_mode="rceil"
+            )
+        time_us = benchmark_cuda_function_in_microseconds(
+            lambda x, b: triton_to_mxfp4_dim0(
+                x, inner_block_size=b, scaling_mode="rceil"
+            ),
+            x,
+            BLOCK_SIZE,
+        )
+        assert y_d0.dtype == torch.uint8
+        assert s_d0.dtype == torch.float8_e8m0fnu
+        bytes_r = x.numel() * bytes_per_el_bf16
+        bytes_w = (y_d0.numel() + s_d0.numel()) * bytes_per_el_fp8
+        bps = (bytes_r + bytes_w) / (time_us / 1e6)
+
+    elif mode == "dim0_mxfp4_dequant":
+        y_d0, s_d0 = triton_to_mxfp4_dim0(
+            x, inner_block_size=BLOCK_SIZE, scaling_mode="rceil"
+        )
+        to_dtype_c = torch.compile(to_dtype)
+        out_hp = to_dtype_c(
+            y_d0, s_d0, torch.float4_e2m1fn_x2, BLOCK_SIZE, torch.bfloat16
+        )
+
+        for _ in range(2):
+            __ = to_dtype_c(
+                y_d0, s_d0, torch.float4_e2m1fn_x2, BLOCK_SIZE, torch.bfloat16
+            )
+        time_us = benchmark_cuda_function_in_microseconds(
+            lambda q, s, b: to_dtype_c(q, s, torch.float4_e2m1fn_x2, b, torch.bfloat16),
+            y_d0,
+            s_d0,
+            BLOCK_SIZE,
+        )
+        assert out_hp.dtype == torch.bfloat16
+        bytes_r = (y_d0.numel() + s_d0.numel()) * bytes_per_el_fp8
+        bytes_w = out_hp.numel() * bytes_per_el_bf16
+        bps = (bytes_r + bytes_w) / (time_us / 1e6)
+
+    elif mode == "dim0_mxfp4_triton_dequant":
+        y_d0, s_d0 = triton_to_mxfp4_dim0(
+            x, inner_block_size=BLOCK_SIZE, scaling_mode="rceil"
+        )
+        out_hp = triton_mxfp4_dequant_dim0(
+            y_d0, s_d0, torch.bfloat16, scale_block_size=BLOCK_SIZE
+        )
+
+        for _ in range(2):
+            __ = triton_mxfp4_dequant_dim0(
+                y_d0, s_d0, torch.bfloat16, scale_block_size=BLOCK_SIZE
+            )
+        time_us = benchmark_cuda_function_in_microseconds(
+            lambda q, s, b: triton_mxfp4_dequant_dim0(
+                q, s, torch.bfloat16, scale_block_size=b
+            ),
+            y_d0,
+            s_d0,
+            BLOCK_SIZE,
+        )
+        assert out_hp.dtype == torch.bfloat16
+        bytes_r = (y_d0.numel() + s_d0.numel()) * bytes_per_el_fp8
+        bytes_w = out_hp.numel() * bytes_per_el_bf16
         bps = (bytes_r + bytes_w) / (time_us / 1e6)
 
     elif mode == "dim0_mxfp8_rceil":
