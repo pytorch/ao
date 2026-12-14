@@ -6,39 +6,13 @@
 
 """Runtime availability checks for the CuteDSL NVFP4 RHT kernels."""
 
-import importlib.util
-
 import torch
 
+from torchao.prototype.moe_training.kernels.dsl_runtime import (
+    _cutedsl_runtime_available,
+    _missing_cutedsl_runtime_packages,
+)
 from torchao.utils import is_cuda_version_at_least, is_sm_at_least_100
-
-# Import name -> pip package name for the required runtime packages.
-_CUTEDSL_RUNTIME_PACKAGES = {
-    "cuda.bindings.driver": "cuda-python",
-    "cutlass": "nvidia-cutlass-dsl",
-    "cutlass.cute": "nvidia-cutlass-dsl",
-    "tvm_ffi": "apache-tvm-ffi",
-}
-
-
-def _missing_cutedsl_runtime_packages() -> list:
-    """Return the list of missing CuteDSL runtime packages (empty if all present)."""
-    missing = []
-    for module_name, package_name in _CUTEDSL_RUNTIME_PACKAGES.items():
-        try:
-            spec = importlib.util.find_spec(module_name)
-        except (ModuleNotFoundError, ValueError):
-            # ModuleNotFoundError: parent module absent (e.g. 'cuda' on CPU)
-            # ValueError: malformed module name
-            spec = None
-        if spec is None and package_name not in missing:
-            missing.append(package_name)
-    return missing
-
-
-def _cutedsl_runtime_available() -> bool:
-    """True iff the cuda-python + nvidia-cutlass-dsl + apache-tvm-ffi packages are importable."""
-    return len(_missing_cutedsl_runtime_packages()) == 0
 
 
 def cutedsl_nvfp4_kernels_available() -> bool:
