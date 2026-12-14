@@ -41,6 +41,11 @@ from torchao.utils import (
 # Needed since changing args to function causes recompiles
 torch._dynamo.config.cache_size_limit = 128
 
+# Rowwise F.scaled_grouped_mm is not currently supported on SM100+:
+#   Arch conditional MMA instruction used without targeting sm90a
+#   compute capability. Aborting.
+_BMM_SM100_REASON = "fp8 bmm (rowwise F.scaled_grouped_mm) is not supported on SM100+"
+
 
 class ToyLinearModel(torch.nn.Module):
     def __init__(self, in_features, out_features, bias):
@@ -223,7 +228,7 @@ class TestFloat8Tensor(TorchAOIntegrationTestCase):
     )
     @common_utils.parametrize(
         "kernel_preference",
-        [KernelPreference.AUTO, KernelPreference.TORCH, KernelPreference.MSLK],
+        [KernelPreference.AUTO, KernelPreference.TORCH],
     )
     # Inputs are (M,..), K, N
     @common_utils.parametrize(
@@ -268,7 +273,7 @@ class TestFloat8Tensor(TorchAOIntegrationTestCase):
     @common_utils.parametrize("granularity", [PerTensor(), PerRow()])
     @common_utils.parametrize(
         "kernel_preference",
-        [KernelPreference.AUTO, KernelPreference.TORCH, KernelPreference.MSLK],
+        [KernelPreference.AUTO, KernelPreference.TORCH],
     )
     # Inputs are (M,..), K, N
     @common_utils.parametrize(
@@ -349,20 +354,6 @@ class TestFloat8Tensor(TorchAOIntegrationTestCase):
         if mode == "weight-only" and kernel_preference != KernelPreference.AUTO:
             return unittest.skip(
                 "weight only quant only uses AUTO kernel preference right now"
-            )
-
-        if kernel_preference == KernelPreference.MSLK and (
-            (not _is_mslk_available())
-            or (not torch.cuda.is_available() and not is_sm_at_least_90())
-        ):
-            return unittest.skip("Requires mslk to run mslk kernel preference test")
-
-        if kernel_preference == KernelPreference.MSLK and isinstance(
-            granularity, PerTensor
-        ):
-            return unittest.skip(
-                "tensorwise-scaled MSLK gemm (torch.ops.mslk.f8f8bf16) is no longer "
-                "supported, use KernelPreference.TORCH instead"
             )
 
         error_context = (
@@ -862,15 +853,6 @@ class TestFloat8Tensor(TorchAOIntegrationTestCase):
         other_kernel_preferences = [
             KernelPreference.AUTO,
         ]
-        # MSLK no longer supports tensorwise-scaled gemm (torch.ops.mslk.f8f8bf16),
-        # so it is only exercised for non-PerTensor granularities here.
-        if (
-            _is_mslk_available()
-            and torch.cuda.is_available()
-            and is_sm_at_least_90()
-            and not isinstance(granularity, PerTensor)
-        ):
-            other_kernel_preferences.append(KernelPreference.MSLK)
 
         quantized_outputs = {}
         for kp in other_kernel_preferences:
@@ -916,7 +898,7 @@ class TestFloat8Tensor(TorchAOIntegrationTestCase):
     @unittest.skipIf(
         torch.cuda.is_available() and not is_sm_at_least_90(), "Need sm90+"
     )
-    @unittest.skipIf(not _is_mslk_available(), "Need mslk")
+    @unittest.skipIf(is_sm_at_least_100(), _BMM_SM100_REASON)
     def test_bmm(self):
         # only support per row quantization
         config = Float8DynamicActivationFloat8WeightConfig(granularity=PerRow())
@@ -946,7 +928,7 @@ class TestFloat8Tensor(TorchAOIntegrationTestCase):
     @unittest.skipIf(
         torch.cuda.is_available() and not is_sm_at_least_90(), "Need sm90+"
     )
-    @unittest.skipIf(not _is_mslk_available(), "Need mslk")
+    @unittest.skipIf(is_sm_at_least_100(), _BMM_SM100_REASON)
     def test_bmm_weight_in_bkn_layout(self):
         # Tests rowwise quantization of a 3d weight stored with shape (B, K, N)
         # and contigous with that shape. Since the `K` dimension is not last, we
@@ -1077,7 +1059,7 @@ class TestFloat8Tensor(TorchAOIntegrationTestCase):
     @unittest.skipIf(
         torch.cuda.is_available() and not is_sm_at_least_90(), "Need sm90+"
     )
-    @unittest.skipIf(not _is_mslk_available(), "Need mslk")
+    @unittest.skipIf(is_sm_at_least_100(), _BMM_SM100_REASON)
     def test_moe_weight_reshape_ops(self):
         # only per row quantization is supported for bmm
         granularity = PerRow()
@@ -1087,40 +1069,6 @@ class TestFloat8Tensor(TorchAOIntegrationTestCase):
     # TODO: we have some other tests living in https://github.com/pytorch/ao/blob/4ecc89edd7b5cfc12e6f80854c85d04c472a0eb0/test/dtypes/test_affine_quantized_float.py#L743
     # that should be moved here after v1 config is deprecated:
     # https://github.com/pytorch/ao/issues/2649
-    @unittest.skipIf(
-        torch.cuda.is_available() and not is_sm_at_least_90(), "Need sm90+"
-    )
-    @unittest.skipIf(not _is_mslk_available(), "Need mslk")
-    def test_expected_gpu_kernel_mslk(self):
-        """Making sure KernelPreference.MSLK calls correct quantize and gemm kernels
-        and the bias add happens in the gemm kernel for per row quantization
-        """
-        torch.compiler.reset()
-
-        M, K, N = 128, 256, 512
-        device = get_current_accelerator_device()
-        m = torch.nn.Sequential(
-            torch.nn.Linear(K, N, device=device, dtype=torch.bfloat16)
-        )
-        config = Float8DynamicActivationFloat8WeightConfig(
-            granularity=PerRow(),
-            kernel_preference=KernelPreference.MSLK,
-        )
-        quantize_(m, config)
-        m = torch.compile(m)
-        x = torch.randn(M, K, device=device, dtype=torch.bfloat16)
-        out, code = run_and_get_code(m, x)
-
-        # 1. check at least one occurrence of the quantize op and rowwise gemm op
-        # 2. check that there are no additional kernels like `triton_poi_fused_add_0`
-        # are run, since the bias add should happen in the `f8f8bf16_rowwise.default`
-        # op instead of separately
-        FileCheck().check_count(
-            "torch.ops.triton.quantize_fp8_row.default(", 1
-        ).check_count("torch.ops.mslk.f8f8bf16_rowwise.default(", 1).check_not(
-            ".run("
-        ).run(code[0])
-
     @unittest.skipIf(
         torch.cuda.is_available() and not is_sm_at_least_90(), "Need sm90+"
     )
