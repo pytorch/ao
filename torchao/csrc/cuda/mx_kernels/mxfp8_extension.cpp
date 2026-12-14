@@ -69,7 +69,6 @@ void launch_fused_pad_token_groups_cuda(
     int dim,
     int num_groups,
     int dtype_size,
-    int dtype_enum,
     cudaStream_t stream);
 
 void launch_fused_unpad_token_groups_cuda(
@@ -81,7 +80,6 @@ void launch_fused_unpad_token_groups_cuda(
     int dim,
     int num_groups,
     int dtype_size,
-    int dtype_enum,
     cudaStream_t stream);
 
 // Helper for tensor validation
@@ -326,13 +324,6 @@ std::tuple<Tensor, Tensor, Tensor> fused_pad_token_groups(
   // Allocate zero-initialized output (zeros for padding required by quantization)
   Tensor output = torch::stable::new_zeros(inputs, {output_rows, dim}, inputs.scalar_type());
 
-  // Determine dtype parameters
-  int dtype_size = inputs.element_size();
-  int dtype_enum = 0; // 0=fp32, 1=bf16
-  if (inputs.scalar_type() == torch::headeronly::ScalarType::BFloat16) {
-    dtype_enum = 1;
-  }
-
   // Launch copy kernel (overwrites zeros with real data)
   launch_fused_pad_token_groups_cuda(
       inputs.data_ptr(),
@@ -342,8 +333,7 @@ std::tuple<Tensor, Tensor, Tensor> fused_pad_token_groups(
       num_tokens,
       dim,
       num_groups,
-      dtype_size,
-      dtype_enum,
+      inputs.element_size(),
       stream
   );
 
@@ -388,13 +378,6 @@ Tensor fused_unpad_token_groups(
   // Allocate output tensor for unpadded data
   Tensor output = torch::stable::new_empty(inputs, {num_tokens, dim}, inputs.scalar_type());
 
-  // Determine dtype parameters
-  int dtype_size = inputs.element_size();
-  int dtype_enum = 0; // 0=fp32, 1=bf16
-  if (inputs.scalar_type() == torch::headeronly::ScalarType::BFloat16) {
-    dtype_enum = 1;
-  }
-
   // Get CUDA stream using stable ABI
   void* stream_ptr = nullptr;
   TORCH_ERROR_CODE_CHECK(aoti_torch_get_current_cuda_stream(inputs.get_device_index(), &stream_ptr));
@@ -409,8 +392,7 @@ Tensor fused_unpad_token_groups(
       num_tokens,
       dim,
       num_groups,
-      dtype_size,
-      dtype_enum,
+      inputs.element_size(),
       stream
   );
 

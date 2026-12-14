@@ -1241,6 +1241,36 @@ def test_cuda_fused_unpad_token_groups(
     )
 
 
+@pytest.mark.skipif(
+    not _mxfp8_cuda_kernels_available,
+    reason="CUDA kernel requires sm_100 and CUDA 12.8+",
+)
+@skip_if_rocm("ROCm enablement in progress")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("dim", [16, 17])
+@pytest.mark.parametrize("storage_offset", [0, 1])
+def test_cuda_fused_pad_unpad_token_groups_layout(dtype, dim, storage_offset):
+    num_tokens = 5
+    inputs = torch.arange(
+        num_tokens * dim + storage_offset, device="cuda", dtype=dtype
+    )[storage_offset:].reshape(num_tokens, dim)
+    group_offsets = torch.tensor([2, num_tokens], device="cuda", dtype=torch.int32)
+
+    ref_padded, ref_starts, ref_ends = torch_pad_token_groups(inputs, group_offsets, 32)
+    padded, starts, ends = fused_pad_token_groups_cuda(inputs, group_offsets, 32)
+    torch.testing.assert_close(padded, ref_padded, rtol=0, atol=0)
+    torch.testing.assert_close(starts, ref_starts)
+    torch.testing.assert_close(ends, ref_ends)
+
+    padded_storage = ref_padded.new_empty(ref_padded.numel() + storage_offset)
+    padded_input = padded_storage[storage_offset:].view_as(ref_padded)
+    padded_input.copy_(ref_padded)
+    unpadded = fused_unpad_token_groups_cuda(
+        padded_input, group_offsets, ref_starts, num_tokens, 32
+    )
+    torch.testing.assert_close(unpadded, inputs, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("round_scales_to_power_of_2", [True, False])
 @pytest.mark.parametrize(
     "m,k",
