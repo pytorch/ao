@@ -18,6 +18,7 @@ from torchao.quantization.granularity import (
 from torchao.quantization.quant_primitives import (
     _DTYPE_TO_BIT_WIDTH,
     MappingType,
+    ZeroPointDomain,
     _choose_scale_float8,
     _dequantize_affine_float8,
     _fake_quantize_affine,
@@ -278,6 +279,7 @@ class IntxFakeQuantizer(FakeQuantizerBase):
         zero_point_precision = self.config.zero_point_precision
         zero_point_domain = self.config.zero_point_domain
         is_symmetric = self.config.is_symmetric
+        dtype = self.config.dtype
 
         # get group size
         if isinstance(granularity, PerAxis):
@@ -291,20 +293,24 @@ class IntxFakeQuantizer(FakeQuantizerBase):
         # get scales and zero points
         # TODO: refactor this to use `choose_qparams_affine`
         if self._should_compute_qparams():
-            if self.config.dtype == torch.int32:
+            if dtype == torch.int32 or (
+                not is_symmetric and zero_point_domain == ZeroPointDomain.INT
+            ):
                 (self.scale, self.zero_point) = choose_qparams_affine(
                     x,
                     mapping_type=self.config.mapping_type,
                     block_size=(1, group_size),
-                    target_dtype=self.config.dtype,
+                    target_dtype=dtype,
                     quant_min=self.config.quant_min,
                     quant_max=self.config.quant_max,
                     eps=self.config.eps,
                     scale_dtype=scale_precision,
                     zero_point_dtype=zero_point_precision,
+                    # Preserve the grouped qparam shape for low-bit dtypes.
+                    keepdim=dtype != torch.int32,
                 )
             else:
-                bit_width = _DTYPE_TO_BIT_WIDTH[self.config.dtype]
+                bit_width = _DTYPE_TO_BIT_WIDTH[dtype]
                 if is_symmetric:
                     self.scale, self.zero_point = self._choose_group_qparams_symmetric(
                         x, bit_width, group_size
