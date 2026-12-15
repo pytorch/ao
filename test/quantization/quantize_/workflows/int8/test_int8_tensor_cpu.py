@@ -14,7 +14,7 @@ from torchao.quantization import (
     Int8StaticActivationInt8WeightConfig,
     quantize_,
 )
-from torchao.quantization.granularity import PerRow, PerTensor
+from torchao.quantization.granularity import PerGroup, PerRow, PerTensor
 from torchao.quantization.quant_primitives import (
     _DTYPE_TO_QVALUE_BOUNDS,
     MappingType,
@@ -32,6 +32,21 @@ from torchao.utils import (
 
 @common_utils.instantiate_parametrized_tests
 class TestInt8TensorCPU(TorchAOIntegrationTestCase):
+    @common_utils.parametrize("granularity", [PerRow(), PerGroup(4), PerTensor()])
+    def test_empty_slice(self, granularity):
+        tensor = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+        quantized = Int8Tensor.from_hp(tensor, granularity, MappingType.ASYMMETRIC)
+
+        for index in (
+            slice(1, 1),
+            (slice(None), slice(4, 4)),
+            (slice(1, 1), slice(2, 3)),
+        ):
+            with self.subTest(index=index):
+                sliced = quantized[index]
+                self.assertIsInstance(sliced, Int8Tensor)
+                self.assertEqual(sliced.dequantize(torch.float16), tensor[index].half())
+
     # Note: The reduce_range parameter can be manually set by users via the config.
     # This UT only tests automatic reduce_range to avoid CI failures on CPUs without VNNI support.
     @common_utils.parametrize("dtype", [torch.bfloat16, torch.float32])
