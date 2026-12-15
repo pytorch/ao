@@ -403,6 +403,19 @@ def torch_version_at_least(min_version):
     return parse_version(torch.__version__) >= parse_version(min_version)
 
 
+try:
+    from torch._subclasses.fake_tensor import get_fake_mode as _get_fake_mode
+except ImportError:
+    # TODO: delete this fallback once torchao requires torch 2.17, which has get_fake_mode
+    from torch._subclasses.fake_tensor import maybe_get_fake_mode
+
+    def _get_fake_mode(t):
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
+
 """
 Helper function for implementing aten op or torch function dispatch
 and dispatching to these implementations.
