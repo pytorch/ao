@@ -36,12 +36,17 @@ INT4_HQQ_CONFIG = Int4WeightOnlyConfig(
 )
 
 
-@unittest.skipIf(not torch.cuda.is_available(), "Need CUDA available")
-@unittest.skipIf(not is_sm_at_least_90(), "Need sm90+")
+@unittest.skipUnless(
+    torch.cuda.is_available()
+    and torch.version.cuda
+    and torch.cuda.get_device_capability()[0] >= 8,
+    "Requires the CUDA int4 tensor core kernel",
+)
 class TestInt4TilePackedTo4dTensor(TorchAOIntegrationTestCase):
     def setUp(self):
         self.GPU_DEVICES = ["cuda"] if torch.cuda.is_available() else []
 
+    @unittest.skipIf(not is_sm_at_least_90(), "Need sm90+")
     @parametrize(
         "sizes",
         [
@@ -221,6 +226,38 @@ class TestInt4TilePackedTo4dTensor(TorchAOIntegrationTestCase):
     @parametrize("config", [INT4_CONFIG, INT4_HQQ_CONFIG])
     def test_slice_and_copy_similar_to_vllm(self, config):
         self._test_slice_and_copy_similar_to_vllm(config)
+
+    def test_padded_n_slices(self):
+        weight = torch.randn(1004, 1024, device="cuda", dtype=torch.bfloat16)
+        packed = Int4TilePackedTo4dTensor.from_hp(weight, [1, 128])
+        x = torch.randn(4, 1024, device="cuda", dtype=weight.dtype)
+        expected = torch.nn.functional.linear(x, packed)
+        for start, end in ((256, 496), (496, 1004)):
+            with self.subTest(start=start, end=end):
+                shard = packed[start:end]
+                self.assertEqual(
+                    shard.qdata.data_ptr(), packed.qdata[start // 8].data_ptr()
+                )
+                self.assertEqual(
+                    shard.scale_and_zero.data_ptr(),
+                    packed.scale_and_zero[:, start].data_ptr(),
+                )
+                dst = Int4TilePackedTo4dTensor.from_hp(weight[start:end], [1, 128])
+                dst.copy_(shard)
+                for local_weight in (shard, dst):
+                    torch.testing.assert_close(
+                        torch.nn.functional.linear(x, local_weight),
+                        expected[:, start:end],
+                        rtol=0,
+                        atol=0,
+                    )
+
+    def test_unaligned_n_slices(self):
+        weight = torch.randn(1004, 1024, device="cuda", dtype=torch.bfloat16)
+        packed = Int4TilePackedTo4dTensor.from_hp(weight, [1, 128])
+        for index in (slice(502, None), slice(None, 502), slice(None, None, 2)):
+            with self.subTest(index=index), self.assertRaises(NotImplementedError):
+                packed[index]
 
     @parametrize("device", ["cuda"])
     @parametrize("dtype", [torch.bfloat16])

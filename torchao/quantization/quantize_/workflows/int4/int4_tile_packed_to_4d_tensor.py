@@ -98,6 +98,23 @@ class Int4TilePackedTo4dTensor(TorchAOBaseTensor):
         # qdata.shape[-1] is inner_k_tiles / 2, and each inner tile spans 16 columns.
         return self.qdata.shape[-1] * 2 * 16
 
+    def _slice_n(self, start, end):
+        # Derive the tile height from the physical rows, including any padding.
+        tile_n = self.scale_and_zero.shape[1] // self.qdata.shape[0]
+        if start != end and (start % tile_n or (end != self.shape[0] and end % tile_n)):
+            raise NotImplementedError(
+                f"N slices must align to {tile_n} rows or end at the logical N"
+            )
+        length = end - start
+        packed_n = find_multiple(length, tile_n)
+        return Int4TilePackedTo4dTensor(
+            self.qdata.narrow(0, start // tile_n, packed_n // tile_n),
+            self.scale_and_zero.narrow(1, start, packed_n),
+            self.block_size,
+            (length, self.shape[1]),
+            act_pre_scale=self.act_pre_scale,
+        )
+
     def _slice_k(self, start, end):
         tile_k = self._tile_k
         group_size = self.block_size[-1]
@@ -344,56 +361,19 @@ def _(func, _types, args, _kwargs):
     )
 
     start, end, step = slice(start, end, step).indices(data_len)
-    if dim == 1:
-        if step != 1:
-            raise NotImplementedError("K slicing requires a unit step")
-        if start == 0 and end == data_len:
-            return Int4TilePackedTo4dTensor(
-                self.qdata,
-                self.scale_and_zero,
-                self.block_size,
-                self.shape,
-                self.act_pre_scale,
-            )
-        return self._slice_k(start, max(start, end))
-
-    pw_len = self.qdata.shape[0]
-    sz_len = self.scale_and_zero.shape[1]
-
-    if pw_len == 0 or sz_len == 0:
+    if step != 1:
+        axis = "N" if dim == 0 else "K"
+        raise NotImplementedError(f"{axis} slicing requires a unit step")
+    if start == 0 and end == data_len:
         return Int4TilePackedTo4dTensor(
             self.qdata,
             self.scale_and_zero,
             self.block_size,
             self.shape,
-            act_pre_scale=self.act_pre_scale,
+            self.act_pre_scale,
         )
-
-    pw_ratio = data_len / pw_len
-    start_pw = int(start / pw_ratio)
-    end_pw = int(end / pw_ratio)
-
-    sz_ratio = data_len / sz_len
-    start_sz = int(start / sz_ratio)
-    end_sz = int(end / sz_ratio)
-
-    qdata = aten.slice(self.qdata, dim, start_pw, end_pw, step)
-    scale_and_zero = aten.slice(self.scale_and_zero, 1 - dim, start_sz, end_sz, step)
-
-    # Calculate new shape after slicing
-    new_shape = list(self.shape)
-    new_shape[dim] = end - start
-
-    block_size = list(self.block_size)
-    block_size[dim] = min(block_size[dim], new_shape[dim])
-
-    return Int4TilePackedTo4dTensor(
-        qdata,
-        scale_and_zero,
-        block_size,
-        new_shape,
-        act_pre_scale=self.act_pre_scale,
-    )
+    end = max(start, end)
+    return self._slice_n(start, end) if dim == 0 else self._slice_k(start, end)
 
 
 # Keep the common copier's metadata validation and optional-tensor handling.
