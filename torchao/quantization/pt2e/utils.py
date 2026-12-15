@@ -41,7 +41,7 @@ except ImportError:
         return LeafSpec()
 
 
-from torchao.utils import _assert_and_get_unique_device
+from torchao.utils import _assert_and_get_unique_device, _get_fake_mode
 
 __all__ = [
     "is_per_tensor",
@@ -768,7 +768,8 @@ def _assign_fused_conv_parameters(
         with m.graph.inserting_before(conv_node):
             get_bias_node = m.graph.get_attr(bias_attr_name)
         if "val" in conv_node.meta:
-            get_bias_node.meta["val"] = conv_node.meta["val"].fake_mode.from_tensor(
+            fake_mode = _get_fake_mode(conv_node.meta["val"])
+            get_bias_node.meta["val"] = fake_mode.from_tensor(
                 fused_bias,
                 static_shapes=True,
             )
