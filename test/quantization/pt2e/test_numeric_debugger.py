@@ -11,12 +11,12 @@ import unittest
 from collections import Counter
 
 import torch
-from torch.testing._internal.common_quantization import TestHelperModules
 from torch.testing._internal.common_utils import IS_WINDOWS, run_tests
 
 from torchao.quantization.pt2e import (
     prepare_for_propagation_comparison,
 )
+from torchao.testing.pt2e._common_quantization import TestHelperModules
 from torchao.testing.pt2e.utils import PT2ENumericDebuggerTestCase
 
 # Increase cache size limit to avoid FailOnRecompileLimitHit error when running multiple tests

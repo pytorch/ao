@@ -11,14 +11,6 @@ from enum import Enum
 
 import torch
 import torch.nn as nn
-from torch.testing._internal.common_quantization import (
-    NodeSpec as ns,
-)
-from torch.testing._internal.common_quantization import (
-    QuantizationTestCase,
-    skipIfNoInductorSupport,
-    skipIfNoX86,
-)
 from torch.testing._internal.common_quantized import override_quantized_engine
 from torch.testing._internal.common_utils import run_tests, skipIfTorchDynamo
 
@@ -33,6 +25,14 @@ from torchao.quantization.pt2e.quantize_pt2e import (
 from torchao.quantization.pt2e.quantizer.x86_inductor_quantizer import (
     QUANT_ANNOTATION_KEY,
     X86InductorQuantizer,
+)
+from torchao.testing.pt2e._common_quantization import (
+    NodeSpec as ns,
+)
+from torchao.testing.pt2e._common_quantization import (
+    QuantizationTestCase,
+    skipIfNoInductorSupport,
+    skipIfNoX86,
 )
 
 

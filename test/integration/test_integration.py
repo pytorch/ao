@@ -21,6 +21,7 @@ from torch.testing import FileCheck
 
 import torchao
 from torchao.quantization.granularity import PerGroup
+from torchao.quantization.pt2e.observer import MovingAveragePerChannelMinMaxObserver
 
 # APIs to be deprecated (used for torch 2.2.2 and 2.3)
 from torchao.quantization.quant_api import (
@@ -175,7 +176,7 @@ class PythonQuantUtilOpUnitTest(unittest.TestCase):
         min_val, max_val = torch.aminmax(x, dim=1)
 
         # reference
-        weight_obs = torch.ao.quantization.MovingAveragePerChannelMinMaxObserver(
+        weight_obs = MovingAveragePerChannelMinMaxObserver(
             dtype=qint_dtype,
             quant_min=qmin,
             quant_max=qmax,

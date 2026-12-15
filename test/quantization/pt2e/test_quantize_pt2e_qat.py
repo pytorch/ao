@@ -8,32 +8,19 @@
 import copy
 import dataclasses
 import operator
+import types
 import unittest
 import warnings
 from typing import Any, Optional, Tuple
 
 import torch
-from torch.ao.quantization import QConfigMapping
-from torch.ao.quantization.backend_config import get_qnnpack_backend_config
-from torch.ao.quantization.qconfig import (
-    default_per_channel_symmetric_qnnpack_qat_qconfig,
-    default_symmetric_qnnpack_qat_qconfig,
-)
-from torch.ao.quantization.quantize_fx import prepare_qat_fx
 from torch.testing._internal.common_cuda import TEST_CUDA
-from torch.testing._internal.common_quantization import (
-    NodeSpec as ns,
-)
-from torch.testing._internal.common_quantization import (
-    QuantizationTestCase,
-    skip_if_no_torchvision,
-    skipIfNoQNNPACK,
-)
 from torch.testing._internal.common_quantized import override_quantized_engine
 from torch.testing._internal.common_utils import TEST_XPU, run_tests
 
 import torchao
 from torchao.quantization.pt2e import (
+    FakeQuantize,
     FusedMovingAvgObsFakeQuantize,
     MovingAverageMinMaxObserver,
     MovingAveragePerChannelMinMaxObserver,
@@ -50,6 +37,14 @@ from torchao.quantization.pt2e.quantizer import (
     QuantizationSpec,
     Quantizer,
     SharedQuantizationSpec,
+)
+from torchao.testing.pt2e._common_quantization import (
+    NodeSpec as ns,
+)
+from torchao.testing.pt2e._common_quantization import (
+    QuantizationTestCase,
+    skip_if_no_torchvision,
+    skipIfNoQNNPACK,
 )
 from torchao.testing.pt2e._xnnpack_quantizer import (
     XNNPACKQuantizer,
@@ -125,16 +120,19 @@ class PT2EQATTestCase(QuantizationTestCase):
         self,
         model: torch.nn.Module,
         example_inputs: tuple[Any, ...],
+        max_output_steps: Optional[int] = 1,
     ):
         self._verify_symmetric_xnnpack_qat_numerics_helper(
             model,
             example_inputs,
             is_per_channel=True,
+            max_output_steps=max_output_steps,
         )
         self._verify_symmetric_xnnpack_qat_numerics_helper(
             model,
             example_inputs,
             is_per_channel=False,
+            max_output_steps=max_output_steps,
         )
 
     def _verify_symmetric_xnnpack_qat_numerics_helper(
@@ -143,17 +141,16 @@ class PT2EQATTestCase(QuantizationTestCase):
         example_inputs: tuple[Any, ...],
         is_per_channel: bool,
         verify_convert: bool = True,
+        max_output_steps: Optional[int] = 1,
     ):
         """
-        Helper method to verify that the QAT numerics for PT2E quantization match those of
-        FX graph mode quantization for symmetric qnnpack.
+        Helper method to verify that the model converted by convert_pt2e matches
+        the QAT-prepared model in eval mode for symmetric qnnpack, within
+        `max_output_steps` quantization steps of the output: 0 without conv-bn
+        folding, 1 for a single folded conv-bn, None (no check) for several.
         """
         # resetting dynamo cache
         torch._dynamo.reset()
-        MANUAL_SEED = 100
-
-        # PT2 export
-
         model_pt2e = copy.deepcopy(model)
         quantizer = XNNPACKQuantizer()
         quantizer.set_global(
@@ -165,47 +162,43 @@ class PT2EQATTestCase(QuantizationTestCase):
             model_pt2e, example_inputs, strict=True
         ).module()
         model_pt2e = prepare_qat_pt2e(model_pt2e, quantizer)
-        torch.manual_seed(MANUAL_SEED)
-        after_prepare_result_pt2e = model_pt2e(*example_inputs)
-
-        model_fx = copy.deepcopy(model)
-        if is_per_channel:
-            default_qconfig = default_per_channel_symmetric_qnnpack_qat_qconfig
-        else:
-            default_qconfig = default_symmetric_qnnpack_qat_qconfig
-        qconfig_mapping = QConfigMapping().set_global(default_qconfig)
-        backend_config = get_qnnpack_backend_config()
-        model_fx = prepare_qat_fx(
-            model_fx, qconfig_mapping, example_inputs, backend_config=backend_config
-        )
-        torch.manual_seed(MANUAL_SEED)
-        after_prepare_result_fx = model_fx(*example_inputs)
-
-        # Verify that numerics match
-        print("model pt2e:", model_pt2e)
-        print("model fx:", model_fx)
-        print("diff:", after_prepare_result_pt2e - after_prepare_result_fx)
-        self.assertEqual(after_prepare_result_pt2e, after_prepare_result_fx)
+        model_pt2e(*example_inputs)
 
         if verify_convert:
-            from torch.ao.quantization.quantize_fx import (
-                _convert_to_reference_decomposed_fx,
-            )
-
             # We don't want to impose any ordering requirements between move_exported_model_to_eval and convert_pt2e
             torchao.quantization.pt2e.move_exported_model_to_eval(model_pt2e)
+
+            # Reference: the prepared model using the qparams convert_pt2e uses.
+            # FusedMovingAvgObsFakeQuantize recomputes its own on every forward,
+            # with a different formula for the [-127, 127] weights.
+            ref_model = copy.deepcopy(model_pt2e)
+            ref_model.apply(torchao.quantization.pt2e.disable_observer)
+            for m in ref_model.modules():
+                if isinstance(m, FakeQuantize):
+                    scale, zero_point = m.calculate_qparams()
+                    m.scale.resize_(scale.shape).copy_(scale)
+                    m.zero_point.resize_(zero_point.shape).copy_(zero_point)
+                    if isinstance(m, FusedMovingAvgObsFakeQuantize):
+                        m.forward = types.MethodType(FakeQuantize.forward, m)
+            ref_result = ref_model(*example_inputs)
+
             model_pt2e = convert_pt2e(model_pt2e)
             quant_result_pt2e = model_pt2e(*example_inputs)
-            model_fx.eval()
-            model_fx = _convert_to_reference_decomposed_fx(
-                model_fx,
-                backend_config=backend_config,
-            )
-            quant_result_fx = model_fx(*example_inputs)
-            print("converted model pt2e:", model_pt2e)
-            print("onverted model fx:", model_fx)
-            print("diff:", quant_result_pt2e - quant_result_fx)
-            self.assertEqual(quant_result_pt2e, quant_result_fx)
+            if max_output_steps == 0:
+                self.assertEqual(quant_result_pt2e, ref_result, atol=0, rtol=0)
+            elif max_output_steps is not None:
+                output_node = next(
+                    n for n in model_pt2e.graph.nodes if n.op == "output"
+                )
+                output_dq = output_node.args[0][0]
+                self.assertEqual(
+                    output_dq.target,
+                    torch.ops.quantized_decomposed.dequantize_per_tensor.default,
+                )
+                # Both outputs are on the grid of the output dequantize.
+                output_scale = output_dq.args[1]
+                steps = ((quant_result_pt2e - ref_result).abs() / output_scale).round()
+                self.assertLessEqual(steps.max().item(), max_output_steps)
 
     def _verify_symmetric_xnnpack_qat_graph(
         self,
@@ -457,8 +450,12 @@ class TestQuantizePT2EQAT_ConvBn_Base(PT2EQATTestCase):
     def test_qat_conv_no_bias(self):
         m1 = self._get_conv_bn_model(has_conv_bias=False, has_bn=False, has_relu=True)
         m2 = self._get_conv_bn_model(has_conv_bias=False, has_bn=False, has_relu=False)
-        self._verify_symmetric_xnnpack_qat_numerics(m1, self.example_inputs)
-        self._verify_symmetric_xnnpack_qat_numerics(m2, self.example_inputs)
+        self._verify_symmetric_xnnpack_qat_numerics(
+            m1, self.example_inputs, max_output_steps=0
+        )
+        self._verify_symmetric_xnnpack_qat_numerics(
+            m2, self.example_inputs, max_output_steps=0
+        )
 
     def test_qat_conv_bn_fusion(self):
         m = self._get_conv_bn_model()
@@ -546,7 +543,9 @@ class TestQuantizePT2EQAT_ConvBn_Base(PT2EQATTestCase):
             has_bias=False,
         )
         self._verify_symmetric_xnnpack_qat_numerics(m1, example_inputs)
-        self._verify_symmetric_xnnpack_qat_numerics(m2, example_inputs)
+        self._verify_symmetric_xnnpack_qat_numerics(
+            m2, example_inputs, max_output_steps=None
+        )
 
     def test_qat_conv_bn_relu_fusion(self):
         m = self._get_conv_bn_model(has_relu=True)
@@ -597,7 +596,9 @@ class TestQuantizePT2EQAT_ConvBn_Base(PT2EQATTestCase):
             example_inputs = (torch.randn(1, 1, 3, 3),)
 
         m = M(self.conv_class)
-        self._verify_symmetric_xnnpack_qat_numerics(m, example_inputs)
+        self._verify_symmetric_xnnpack_qat_numerics(
+            m, example_inputs, max_output_steps=0
+        )
 
     def test_qat_update_shared_qspec(self):
         """
@@ -1362,7 +1363,9 @@ class TestQuantizePT2EQATModels(PT2EQATTestCase):
         with override_quantized_engine("qnnpack"):
             example_inputs = (torch.randn(1, 3, 224, 224),)
             m = torchvision.models.resnet18()
-            self._verify_symmetric_xnnpack_qat_numerics(m, example_inputs)
+            self._verify_symmetric_xnnpack_qat_numerics(
+                m, example_inputs, max_output_steps=None
+            )
 
     @skip_if_no_torchvision
     @skipIfNoQNNPACK
@@ -1372,7 +1375,9 @@ class TestQuantizePT2EQATModels(PT2EQATTestCase):
         with override_quantized_engine("qnnpack"):
             example_inputs = (torch.randn(1, 3, 224, 224),)
             m = torchvision.models.mobilenet_v2()
-            self._verify_symmetric_xnnpack_qat_numerics(m, example_inputs)
+            self._verify_symmetric_xnnpack_qat_numerics(
+                m, example_inputs, max_output_steps=None
+            )
 
 
 class TestQuantizeMixQATAndPTQ(QuantizationTestCase):

@@ -12,10 +12,8 @@ from typing import Optional, Union
 
 import torch
 import torch.nn as nn
-from torch.ao.quantization.fx._decomposed import (
-    quantize_per_channel_group,
-)
 
+import torchao.quantization._quantized_decomposed  # noqa: F401
 from torchao.core.config import AOBaseConfig
 from torchao.quantization.quant_primitives import (
     _choose_qparams_and_quantize_affine_hqq,
@@ -80,7 +78,7 @@ def _quantize(
     group_scales = group_scales.reshape(n, -1)
     group_zeros = group_zeros.reshape(n, -1)
 
-    group_qvals = quantize_per_channel_group(
+    group_qvals = torch.ops.quantized_decomposed.quantize_per_channel_group(
         input=vals,
         scales=group_scales,
         zero_points=group_zeros,

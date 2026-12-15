@@ -6,19 +6,9 @@
 
 import contextlib
 import copy
+import warnings
 
 import torch
-from torch.ao.quantization.backend_config import (
-    get_executorch_backend_config,
-)
-from torch.ao.quantization.quantize_fx import (
-    _convert_to_reference_decomposed_fx,
-    prepare_fx,
-)
-from torch.testing._internal.common_quantization import (
-    NodeSpec,
-    QuantizationTestCase,
-)
 from torch.testing._internal.common_utils import TestCase
 from torch.testing._internal.inductor_utils import clone_preserve_strides_offset
 
@@ -31,21 +21,16 @@ from torchao.quantization.pt2e.quantize_pt2e import (
     prepare_pt2e,
     prepare_qat_pt2e,
 )
+from torchao.testing.pt2e._common_quantization import (
+    NodeSpec,
+    QuantizationTestCase,
+)
 
 
 class PT2EQuantizationTestCase(QuantizationTestCase):
     """
     Base QuantizationTestCase for PT2 with some helper methods.
     """
-
-    _MAP_TO_FX_TRACED_OPS = {
-        torch.ops.quantized_decomposed.quantize_per_tensor: torch.ops.quantized_decomposed.quantize_per_tensor.default,
-        torch.ops.quantized_decomposed.dequantize_per_tensor: torch.ops.quantized_decomposed.dequantize_per_tensor.default,
-        torch.ops.quantized_decomposed.quantize_per_channel: torch.ops.quantized_decomposed.quantize_per_channel.default,
-        torch.ops.quantized_decomposed.dequantize_per_channel: torch.ops.quantized_decomposed.dequantize_per_channel.default,
-        torch.ops.quantized_decomposed.quantize_per_tensor.tensor: torch.ops.quantized_decomposed.quantize_per_tensor.tensor,
-        torch.ops.quantized_decomposed.dequantize_per_tensor.tensor: torch.ops.quantized_decomposed.dequantize_per_tensor.tensor,
-    }
 
     def _test_quantizer(
         self,
@@ -55,13 +40,19 @@ class PT2EQuantizationTestCase(QuantizationTestCase):
         expected_node_occurrence,
         expected_node_list=None,
         check_against_fx_quant=False,
-        # TODO: remove the test if fx quant is removed from pytorch
         fx_qconfig_mapping=None,
         export_with_dynamic_shape=False,
         is_qat=False,
         is_debug_mode=False,
         training_ir_node_occurrence=None,
     ):
+        # fx_qconfig_mapping and training_ir_node_occurrence are unused; kept so
+        # that callers passing arguments positionally keep working.
+        if check_against_fx_quant:
+            warnings.warn(
+                "check_against_fx_quant is ignored: the comparison against FX graph "
+                "mode quantization was removed along with torch.ao.quantization"
+            )
         # resetting dynamo cache
         torch._dynamo.reset()
         m_eager = model.eval()
@@ -91,7 +82,7 @@ class PT2EQuantizationTestCase(QuantizationTestCase):
         if is_debug_mode:
             print("quantized model", m)
 
-        pt2_quant_output = m(*example_inputs)
+        m(*example_inputs)
         ns = NodeSpec
         node_occurrence = {
             ns.call_function(k): v for k, v in expected_node_occurrence.items()
@@ -102,34 +93,6 @@ class PT2EQuantizationTestCase(QuantizationTestCase):
         self.checkGraphModuleNodes(
             m, expected_node_occurrence=node_occurrence, expected_node_list=node_list
         )
-        if check_against_fx_quant:
-            qconfig_mapping = fx_qconfig_mapping
-            backend_config = get_executorch_backend_config()
-            m_copy = copy.deepcopy(m_eager)
-            m_fx = prepare_fx(
-                m_copy, qconfig_mapping, example_inputs, backend_config=backend_config
-            )
-            m_fx(*example_inputs)
-            m_fx = _convert_to_reference_decomposed_fx(
-                m_fx, backend_config=backend_config
-            )
-            m_fx = torch.export.export(
-                m_fx,
-                example_inputs,
-                dynamic_shapes=dynamic_shapes if export_with_dynamic_shape else None,
-            ).module()
-            node_occurrence = {}
-            for k, v in PT2EQuantizationTestCase._MAP_TO_FX_TRACED_OPS.items():
-                if k in expected_node_occurrence:
-                    node_occurrence[ns.call_function(v)] = expected_node_occurrence[k]
-            if training_ir_node_occurrence is not None:
-                node_occurrence = {
-                    ns.call_function(k): v
-                    for k, v in training_ir_node_occurrence.items()
-                }
-            self.checkGraphModuleNodes(m_fx, expected_node_occurrence=node_occurrence)
-            fx_quant_output = m_fx(*example_inputs)
-            self.assertEqual(fx_quant_output, pt2_quant_output)
         return m
 
 

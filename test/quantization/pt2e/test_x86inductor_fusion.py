@@ -27,11 +27,6 @@ from torch._inductor.utils import (
     run_and_get_code,
     run_and_get_cpp_code,
 )
-from torch.testing._internal.common_quantization import (
-    skipIfNoDynamoSupport,
-    skipIfNoONEDNN,
-    skipIfNoONEDNNBF16,
-)
 from torch.testing._internal.common_utils import (
     IS_FBCODE,
     IS_LINUX,
@@ -63,6 +58,11 @@ from torchao.quantization.pt2e.quantizer.x86_inductor_quantizer import (
 )
 from torchao.quantization.quantize_.common.quantization_step import (
     QuantizationStep,
+)
+from torchao.testing.pt2e._common_quantization import (
+    skipIfNoDynamoSupport,
+    skipIfNoONEDNN,
+    skipIfNoONEDNNBF16,
 )
 from torchao.testing.pt2e.utils import _generate_ref_quantized_model, qdq_fp8
 from torchao.utils import (

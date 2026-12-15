@@ -7,13 +7,6 @@ import re
 import unittest
 
 import torch
-
-# NOTE: we can copy paste these here if we decide to deprecate them in torch.ao
-from torch.ao.quantization.observer import (
-    HistogramObserver,
-    MinMaxObserver,
-    PerChannelMinMaxObserver,
-)
 from torch.testing._internal import common_utils
 from torch.testing._internal.common_utils import TestCase
 
@@ -24,6 +17,10 @@ from torchao.quantization.observer import (
     AffineQuantizedMSEObserver,
 )
 from torchao.quantization.pt2e import observer as pt2e_observer
+from torchao.quantization.pt2e.observer import (
+    MinMaxObserver,
+    PerChannelMinMaxObserver,
+)
 from torchao.quantization.quant_primitives import MappingType
 
 
@@ -343,22 +340,6 @@ class TestPT2EHistogramObserver(TestCase):
         chosen = obs._compute_quantization_error(start_bin, end_bin)
         full = obs._compute_quantization_error(0, obs.bins - 1)
         return new_min, new_max, chosen, full
-
-    def test_default_matches_torch_ao_default(self):
-        g = torch.Generator().manual_seed(0)
-        symmetric = dict(dtype=torch.qint8, qscheme=torch.per_tensor_symmetric)
-        cases = [
-            (dict(dtype=torch.quint8), torch.randn(1000, generator=g)),
-            (symmetric, torch.randn(256, generator=g).abs()),
-            (symmetric, torch.randn(256, generator=torch.Generator().manual_seed(3))),
-            (symmetric, _sparse_far_tail_input()),
-        ]
-        for kwargs, x in cases:
-            obs = pt2e_observer.HistogramObserver(**kwargs)
-            ref_obs = HistogramObserver(**kwargs)
-            obs(x)
-            ref_obs(x)
-            self.assertEqual(obs.calculate_qparams(), ref_obs.calculate_qparams())
 
     def test_default_clips_and_consider_full_range_keeps_sparse_far_tail(self):
         x = _sparse_far_tail_input()

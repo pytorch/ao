@@ -10,14 +10,6 @@ from typing import Any, Optional
 
 import torch
 from torch._higher_order_ops.out_dtype import out_dtype  # noqa: F401
-from torch.testing._internal.common_quantization import (
-    NodeSpec as ns,
-)
-from torch.testing._internal.common_quantization import (
-    QuantizationTestCase,
-    TestHelperModules,
-    skipIfNoQNNPACK,
-)
 from torch.testing._internal.common_utils import run_tests
 
 from torchao.quantization.pt2e._affine_quantization import (
@@ -30,6 +22,14 @@ from torchao.quantization.pt2e.quantizer import (
     QuantizationAnnotation,
     QuantizationSpec,
     Quantizer,
+)
+from torchao.testing.pt2e._common_quantization import (
+    NodeSpec as ns,
+)
+from torchao.testing.pt2e._common_quantization import (
+    QuantizationTestCase,
+    TestHelperModules,
+    skipIfNoQNNPACK,
 )
 from torchao.testing.pt2e._xnnpack_quantizer import (
     XNNPACKQuantizer,

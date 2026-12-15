@@ -11,7 +11,6 @@ import unittest
 from typing import Any
 
 import torch
-from torch.testing._internal.common_quantization import QuantizationTestCase
 from torch.testing._internal.common_utils import IS_WINDOWS, run_tests
 
 from torchao.quantization.pt2e.observer import (
@@ -26,6 +25,7 @@ from torchao.quantization.pt2e.quantizer import (
     Quantizer,
     SharedQuantizationSpec,
 )
+from torchao.testing.pt2e._common_quantization import QuantizationTestCase
 from torchao.testing.pt2e._xnnpack_quantizer import (
     get_symmetric_quantization_config,
 )

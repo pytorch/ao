@@ -15,13 +15,13 @@ from typing import List, Type
 
 import torch
 import torch.nn.functional as F
-from torch.ao.quantization.fx._decomposed import quantized_decomposed_lib  # noqa: F401
 from torch.testing._internal.common_utils import (
     TestCase,
     instantiate_parametrized_tests,
     parametrize,
 )
 
+import torchao.quantization._quantized_decomposed  # noqa: F401
 from torchao import quantize_
 from torchao.core.config import AOBaseConfig
 from torchao.float8.config import e4m3_dtype

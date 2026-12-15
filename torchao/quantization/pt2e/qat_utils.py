@@ -14,11 +14,11 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import torch
 import torch.nn.functional as F
-from torch.ao.quantization.fx._decomposed import quantized_decomposed_lib  # noqa: F401
 from torch.fx import Graph, GraphModule, Node
 from torch.fx.passes.utils.matcher_utils import SubgraphMatcher
 from torch.fx.subgraph_rewriter import ReplacedPatterns, replace_pattern_with_filters
 
+import torchao.quantization._quantized_decomposed  # noqa: F401
 from torchao.quantization.pt2e.export_utils import WrapperModule
 from torchao.quantization.pt2e.quantizer import (
     DerivedQuantizationSpec,

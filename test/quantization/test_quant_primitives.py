@@ -11,6 +11,7 @@ import unittest
 import torch
 
 from torchao.quantization.granularity import PerRow
+from torchao.quantization.pt2e.observer import PerChannelMinMaxObserver
 from torchao.quantization.quant_primitives import (
     MappingType,
     ZeroPointDomain,
@@ -207,7 +208,7 @@ class TestQuantPrimitives(unittest.TestCase):
         weight = torch.randn(100, 256).to(torch.float16)
 
         # calculate observer scales
-        obs = torch.ao.quantization.PerChannelMinMaxObserver(
+        obs = PerChannelMinMaxObserver(
             ch_axis=0,
             qscheme=torch.per_channel_symmetric,
             quant_min=qmin,

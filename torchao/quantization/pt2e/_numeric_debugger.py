@@ -11,11 +11,12 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 import torch
-from torch.ao.ns.fx.utils import compute_sqnr
 from torch.export import ExportedProgram
 from torch.fx import GraphModule, Node
 from torch.fx.traceback import NodeSource
 from torch.nn import functional as F
+
+from torchao.quantization.utils import compute_error
 
 from .graph_utils import bfs_trace_with_node_process
 
@@ -283,7 +284,7 @@ class QuantizationComparisonResult:
 
     @property
     def sqnr(self) -> object:
-        return self.loss(compute_sqnr)
+        return self.loss(compute_error)
 
     def loss(
         self, loss_function: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
