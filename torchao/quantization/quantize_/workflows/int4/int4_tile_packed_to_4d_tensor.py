@@ -6,6 +6,7 @@
 
 
 import math
+import warnings
 from typing import List, Optional
 
 import torch
@@ -125,6 +126,15 @@ class Int4TilePackedTo4dTensor(TorchAOBaseTensor):
             raise ValueError(
                 f"Cannot use tinygemm int4 kernel with a device of compute capability {torch.cuda.get_device_capability()}, the minimum compute capability is 8.0 for tensor core kernels."
             )
+
+        # The ROCm int4 mm kernels use 16-row n tiles and can fail with a padding of 8
+        if torch.version.hip and ntile_size != 16:
+            warnings.warn(
+                f"int4_tile_packed_ntile={ntile_size} is not supported on ROCm, which "
+                "needs 16 for now. Using 16; pass int4_tile_packed_ntile=16 to remove "
+                "this warning."
+            )
+            ntile_size = 16
 
         # Pre-process: pad to required dimensions
         in_features = find_multiple(orig_in_features, 1024)

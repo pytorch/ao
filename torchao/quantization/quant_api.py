@@ -555,7 +555,7 @@ class Int4WeightOnlyConfig(AOBaseConfig):
         `int4_choose_qparams_algorithm`: variants of choose qparams algorithm to use for int4,
          currently support TINYGEMM ("tinygemm") and HQQ ("hqq")
         `set_inductor_config`: if True, adjusts `torchinductor` settings to recommended values.
-        `int4_tile_packed_ntile`: ntile size for TILED_PACKED_TO_4D format, default is 8 for CUDA platform, 16 for ROCm platform
+        `int4_tile_packed_ntile`: ntile size for TILED_PACKED_TO_4D format, default is 8. ROCm needs 16; other values are replaced with 16 and a warning
 
     Example:
 
