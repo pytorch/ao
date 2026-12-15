@@ -77,8 +77,9 @@ def rope_single_phase1_kernel(
       out[first]  = x[first]*cos - x[second]*sin
       out[second] = x[second]*cos + x[first]*sin
     """
-    pid_b = tl.program_id(axis=0)
-    pid_h = tl.program_id(axis=1)
+    # int64: pid * stride offsets can exceed int32 for large tensors
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_h = tl.program_id(axis=1).to(tl.int64)
     pid_chunk = tl.program_id(axis=2)
 
     # Compute the S range for this chunk
@@ -108,7 +109,7 @@ def rope_single_phase1_kernel(
         # Convert linear offset to (s, pair_idx) coordinates
         local_s = offs // D_HALF
         pair_idx = offs % D_HALF
-        s_idx = s_start + local_s
+        s_idx = s_start.to(tl.int64) + local_s
 
         # Compute element indices for this pair based on RoPE variant
         if ROPE_INTERLEAVED:
@@ -208,8 +209,9 @@ def v_phase1_kernel(
 
     Uses linearized iteration over chunk_size * D elements.
     """
-    pid_b = tl.program_id(axis=0)
-    pid_h = tl.program_id(axis=1)
+    # int64: pid * stride offsets can exceed int32 for large tensors
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_h = tl.program_id(axis=1).to(tl.int64)
     pid_chunk = tl.program_id(axis=2)
 
     # Compute the S range for this chunk
@@ -232,7 +234,7 @@ def v_phase1_kernel(
         # Convert linear offset to (s, d) coordinates
         local_s = offs // D
         d_idx = offs % D
-        s_idx = s_start + local_s
+        s_idx = s_start.to(tl.int64) + local_s
 
         # Input offset [B, S, H, D]
         in_offset = in_base_b + s_idx * stride_in_s + in_base_h + d_idx * stride_in_d
@@ -258,8 +260,9 @@ def single_reduce_kernel(
 
     Grid: (B, H)
     """
-    pid_b = tl.program_id(axis=0)
-    pid_h = tl.program_id(axis=1)
+    # int64: pid * stride offsets can exceed int32 for large tensors
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_h = tl.program_id(axis=1).to(tl.int64)
 
     # Reduce across chunks for this (batch, head)
     x_max = 0.0
@@ -296,8 +299,9 @@ def group_reduce_kernel(
 
     Grid: (B, H_kv)
     """
-    pid_b = tl.program_id(axis=0)
-    pid_hkv = tl.program_id(axis=1)
+    # int64: pid * stride offsets can exceed int32 for large tensors
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_hkv = tl.program_id(axis=1).to(tl.int64)
 
     x_max = 0.0
 
@@ -355,8 +359,9 @@ def rope_single_phase2_kernel(
 
     Grid: (B, H, num_chunks)
     """
-    pid_b = tl.program_id(axis=0)
-    pid_h = tl.program_id(axis=1)
+    # int64: pid * stride offsets can exceed int32 for large tensors
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_h = tl.program_id(axis=1).to(tl.int64)
     pid_chunk = tl.program_id(axis=2)
 
     # Load scale for this head (or head group for GQA)
@@ -378,7 +383,7 @@ def rope_single_phase2_kernel(
         # Convert linear offset to (s, d) coordinates
         local_s = offs // D
         d_idx = offs % D
-        s_idx = s_start + local_s
+        s_idx = s_start.to(tl.int64) + local_s
 
         ptr_offset = base_offset + s_idx * stride_s + d_idx * stride_d
 
@@ -432,8 +437,9 @@ def v_phase2_kernel(
 
     Grid: (B, H, num_chunks)
     """
-    pid_b = tl.program_id(axis=0)
-    pid_h = tl.program_id(axis=1)
+    # int64: pid * stride offsets can exceed int32 for large tensors
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_h = tl.program_id(axis=1).to(tl.int64)
     pid_chunk = tl.program_id(axis=2)
 
     # Load scale for this head
@@ -456,7 +462,7 @@ def v_phase2_kernel(
         # Convert linear offset to (s, d) coordinates
         local_s = offs // D
         d_idx = offs % D
-        s_idx = s_start + local_s
+        s_idx = s_start.to(tl.int64) + local_s
 
         # V input offset [B, S, H, D]
         v_in_offset = v_in_base + s_idx * stride_v_in_s + d_idx * stride_v_in_d

@@ -445,5 +445,93 @@ class TestHadamardAccuracy(TestCase):
             )
 
 
+class TestFP8QuantizeInt64Offsets(TestCase):
+    """Regression tests for int32 pointer-offset overflow (issue #5217).
+
+    With B=17, H=8, S=131072, D=128, stride_b = H * S * D = 134217728, so
+    (B - 1) * stride_b == 2**31. Computing pid_b * stride_b in int32 wraps
+    to -2**31 and the kernel accesses out-of-bounds memory. These tests do
+    not require Hopper/FA3, only a CUDA device with enough free memory for
+    the 4.25 GiB input tensor.
+    """
+
+    B, H, S, D = 17, 8, 131072, 128
+    NUM_CHUNKS = 1024
+
+    def _skip_unless_enough_memory(self):
+        if not torch.cuda.is_available():
+            self.skipTest("Requires CUDA")
+        torch.cuda.empty_cache()
+        free_bytes, _ = torch.cuda.mem_get_info()
+        # Input is 4.25 GiB; leave headroom for the partial-max buffer.
+        if free_bytes < 5 * 1024**3:
+            self.skipTest(
+                f"Requires >= 5 GiB free CUDA memory, got {free_bytes / 1024**3:.2f} GiB"
+            )
+
+    def test_single_phase1_int64_offset(self):
+        self._skip_unless_enough_memory()
+        from torchao.prototype.attention.quantization.triton_qkv_quantization import (
+            single_phase1_kernel,
+        )
+
+        B, H, S, D = self.B, self.H, self.S, self.D
+        num_chunks = self.NUM_CHUNKS
+        x = torch.ones((B, H, S, D), dtype=torch.bfloat16, device="cuda")
+        x[-1] = 2.0
+        partial_max = torch.empty(
+            (B * H * num_chunks,), dtype=torch.float32, device="cuda"
+        )
+        single_phase1_kernel[(B, H, num_chunks)](
+            x,
+            partial_max,
+            x.stride(0),
+            x.stride(1),
+            x.stride(2),
+            x.stride(3),
+            S,
+            D,
+            H,
+            S // num_chunks,
+            num_chunks,
+        )
+        torch.cuda.synchronize()
+        partial_max = partial_max.view(B, H, num_chunks)
+        self.assertTrue(partial_max[0].eq(1.0).all())
+        self.assertTrue(partial_max[-1].eq(2.0).all())
+
+    def test_v_phase1_int64_offset(self):
+        self._skip_unless_enough_memory()
+        from torchao.prototype.attention.quantization.triton_rope_qkv_quantization import (
+            v_phase1_kernel,
+        )
+
+        B, H, S, D = self.B, self.H, self.S, self.D
+        num_chunks = self.NUM_CHUNKS
+        # V input layout is [B, S, H, D]; stride_b = S * H * D, same overflow.
+        x = torch.ones((B, S, H, D), dtype=torch.bfloat16, device="cuda")
+        x[-1] = 3.0
+        partial_max = torch.empty(
+            (B * H * num_chunks,), dtype=torch.float32, device="cuda"
+        )
+        v_phase1_kernel[(B, H, num_chunks)](
+            x,
+            partial_max,
+            x.stride(0),
+            x.stride(1),
+            x.stride(2),
+            x.stride(3),
+            S,
+            D,
+            H,
+            S // num_chunks,
+            num_chunks,
+        )
+        torch.cuda.synchronize()
+        partial_max = partial_max.view(B, H, num_chunks)
+        self.assertTrue(partial_max[0].eq(1.0).all())
+        self.assertTrue(partial_max[-1].eq(3.0).all())
+
+
 if __name__ == "__main__":
     run_tests()
