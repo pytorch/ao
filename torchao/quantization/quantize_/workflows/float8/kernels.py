@@ -74,8 +74,8 @@ def _build_blockwise_fp8_gemm_op() -> Optional[Callable]:
         pid_m = tl.program_id(axis=0)
         pid_n = tl.program_id(axis=1)
         k = tl.cdiv(K, BLOCK_SIZE_K)
-        offs_m = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
-        offs_n = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
+        offs_m = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)).to(tl.int64) % M
+        offs_n = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)).to(tl.int64) % N
         offs_k = tl.arange(0, BLOCK_SIZE_K)
         a_ptrs = a_ptr + offs_m[:, None] * K + offs_k[None, :]
         b_ptrs = b_ptr + offs_n[None, :] * K + offs_k[:, None]
@@ -95,8 +95,8 @@ def _build_blockwise_fp8_gemm_op() -> Optional[Callable]:
             b_s_ptrs += 1
 
         c = accumulator.to(c_ptr.dtype.element_ty)
-        offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-        offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+        offs_m = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)).to(tl.int64)
+        offs_n = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)).to(tl.int64)
         c_ptrs = c_ptr + offs_m[:, None] * N + offs_n[None, :]
         mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
         tl.store(c_ptrs, c, mask=mask)
