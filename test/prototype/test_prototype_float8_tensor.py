@@ -27,8 +27,11 @@ from torchao.quantization import (
     quantize_,
 )
 from torchao.quantization.granularity import PerRow, PerTensor
-from torchao.quantization.quantize_.common import IsStaticQuantizationConfig
-from torchao.quantization.utils import compute_error
+from torchao.quantization.quantize_.common import (
+    IsStaticQuantizationConfig,
+    KernelPreference,
+)
+from torchao.quantization.utils import _quantization_type, compute_error
 from torchao.testing.model_architectures import ToySingleLinearModel, ToyTwoLinearModel
 from torchao.testing.utils import TorchAOIntegrationTestCase
 from torchao.utils import (
@@ -600,6 +603,68 @@ class TestFloat8StaticActivation(TorchAOIntegrationTestCase):
                 self.assertEqual(output.device.type, device)
                 self.assertEqual(output.shape, shape)
                 self.assertEqual(output.dtype, dtype)
+
+
+class TestFloat8StaticActivationExtraReprGolden(common_utils.TestCase):
+    """Repr checks for the two FP8 static patch sites (CPU, TORCH kernel).
+
+    TORCH is pinned so the quantization path is device-independent.
+    """
+
+    def _verify_repr_and_sqnr(self, module, x, y_ref):
+        """Shared verification for both patch sites: quantized weight, patched repr, SQNR."""
+        assert isinstance(module.weight, PrototypeFloat8Tensor)
+        assert repr(module) == (
+            f"Linear(in_features=64, out_features=128, "
+            f"weight={_quantization_type(module.weight)})"
+        )
+        assert compute_error(y_ref, module(x)) > 15.0
+
+    def test_direct_path_extra_repr_golden(self):
+        """Covers the step=None (direct quantization) branch site."""
+        torch.manual_seed(0)
+        m = torch.nn.Linear(64, 128, bias=True, dtype=torch.bfloat16)
+        x = torch.randn(2, 64, dtype=torch.bfloat16)
+        y_ref = m(x).detach().clone()
+
+        config = Float8StaticActivationFloat8WeightConfig(
+            act_quant_scale=torch.tensor([[1.0]], dtype=torch.float32),
+            granularity=PerTensor(),
+            kernel_preference=KernelPreference.TORCH,
+        )
+        quantize_(m, config)
+
+        self._verify_repr_and_sqnr(m, x, y_ref)
+
+    def test_convert_path_extra_repr_golden(self):
+        """Covers the step=convert branch site (freshly created Linear)."""
+        torch.manual_seed(0)
+        model = torch.nn.Sequential(
+            torch.nn.Linear(64, 128, bias=True, dtype=torch.bfloat16)
+        )
+        x = torch.randn(2, 64, dtype=torch.bfloat16)
+        y_ref = model(x).detach().clone()
+
+        quantize_(
+            model,
+            Float8StaticActivationFloat8WeightConfig(
+                step="prepare",
+                granularity=PerTensor(),
+                kernel_preference=KernelPreference.TORCH,
+            ),
+        )
+        with torch.no_grad():
+            model(x)  # calibration
+        quantize_(
+            model,
+            Float8StaticActivationFloat8WeightConfig(
+                step="convert",
+                granularity=PerTensor(),
+                kernel_preference=KernelPreference.TORCH,
+            ),
+        )
+
+        self._verify_repr_and_sqnr(model[0], x, y_ref)
 
 
 if __name__ == "__main__":

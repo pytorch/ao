@@ -10,9 +10,7 @@ to prototype.
 """
 
 import logging
-import types
 from dataclasses import dataclass
-from functools import partial
 from typing import Optional
 
 import torch
@@ -43,6 +41,7 @@ from torchao.quantization.transform_module import (
 from torchao.quantization.utils import (
     _linear_extra_repr,
     _module_extra_repr,
+    _patch_extra_repr,
 )
 
 logger = logging.getLogger(__name__)
@@ -121,13 +120,11 @@ def _uintx_weight_only_transform(
         parameter_name,
         torch.nn.Parameter(quantized_weight, requires_grad=False),
     )
-    module.extra_repr = types.MethodType(
-        partial(
-            _module_extra_repr,
-            original_extra_repr=module.extra_repr,
-            parameter_name=parameter_name,
-        ),
+    _patch_extra_repr(
         module,
+        _module_extra_repr,
+        original_extra_repr=module.extra_repr,
+        parameter_name=parameter_name,
     )
     return module
 
@@ -208,13 +205,11 @@ def _int8_dynamic_activation_uintx_weight_transform(
         parameter_name,
         torch.nn.Parameter(quantized_weight, requires_grad=False),
     )
-    module.extra_repr = types.MethodType(
-        partial(
-            _module_extra_repr,
-            original_extra_repr=module.extra_repr,
-            parameter_name=parameter_name,
-        ),
+    _patch_extra_repr(
         module,
+        _module_extra_repr,
+        original_extra_repr=module.extra_repr,
+        parameter_name=parameter_name,
     )
     return module
 
@@ -621,7 +616,7 @@ def _float8_static_activation_float8_weight_transform(
         )
         linear.weight = torch.nn.Parameter(quantized_tensor, requires_grad=False)
         linear.bias = module.bias
-        linear.extra_repr = types.MethodType(_linear_extra_repr, linear)
+        _patch_extra_repr(linear, _linear_extra_repr)
         return linear
 
     elif step is None:
@@ -671,7 +666,7 @@ def _float8_static_activation_float8_weight_transform(
         )
 
         module.weight = torch.nn.Parameter(quantized_tensor, requires_grad=False)
-        module.extra_repr = types.MethodType(_linear_extra_repr, module)
+        _patch_extra_repr(module, _linear_extra_repr)
         return module
 
     else:

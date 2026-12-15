@@ -3,8 +3,10 @@
 
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
+import functools
 import logging
-from typing import Dict, List, Optional, Tuple
+import types
+from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
@@ -658,6 +660,22 @@ def _module_extra_repr(self, original_extra_repr, parameter_name):
         f"{parameter_name}={_quantization_type(getattr(self, parameter_name))}"
     )
     return ", ".join(module_torchao_extra_repr)
+
+
+def _patch_extra_repr(
+    module: torch.nn.Module, extra_repr_fn: Callable[..., str], **partial_kwargs
+) -> None:
+    """Patch ``module.extra_repr`` in place via ``types.MethodType``.
+
+    Only wraps in ``functools.partial`` when ``partial_kwargs`` is given, so
+    no-kwargs bindings keep ``__name__``/``__qualname__`` introspectable.
+    """
+    fn = (
+        functools.partial(extra_repr_fn, **partial_kwargs)
+        if partial_kwargs
+        else extra_repr_fn
+    )
+    module.extra_repr = types.MethodType(fn, module)
 
 
 def _fp8_mm_compat(weight: torch.Tensor) -> bool:
