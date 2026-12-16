@@ -427,6 +427,14 @@ class Int8DynamicActivationIntxWeightConfig(AOBaseConfig):
         ], (
             f"weight_mapping_type must be MappingType.ASYMMETRIC or MappingType.SYMMETRIC or MappingType.SYMMETRIC_NO_CLIPPING_ERR, but got {self.weight_mapping_type}"
         )
+        if (
+            self.weight_dtype == torch.int1
+            and self.weight_mapping_type != MappingType.ASYMMETRIC
+        ):
+            raise ValueError(
+                f"weight_dtype=torch.int1 only supports MappingType.ASYMMETRIC, "
+                f"but got weight_mapping_type={self.weight_mapping_type}"
+            )
         assert self.act_mapping_type in [
             MappingType.ASYMMETRIC,
             MappingType.SYMMETRIC,
@@ -1464,6 +1472,11 @@ class IntxWeightOnlyConfig(AOBaseConfig):
         ], (
             f"mapping_type must be MappingType.ASYMMETRIC, MappingType.SYMMETRIC, or MappingType.SYMMETRIC_NO_CLIPPING_ERR, but got {self.mapping_type}"
         )
+        if self.weight_dtype == torch.int1 and self.mapping_type != MappingType.ASYMMETRIC:
+            raise ValueError(
+                f"weight_dtype=torch.int1 only supports MappingType.ASYMMETRIC, "
+                f"but got mapping_type={self.mapping_type}"
+            )
 
 
 def _intx_weight_only_quantize_tensor(

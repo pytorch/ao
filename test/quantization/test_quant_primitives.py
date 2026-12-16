@@ -23,6 +23,7 @@ from torchao.quantization.quant_primitives import (
     _maybe_expand_scale_to_tensor_shape,
     _quantize_affine_float8,
     choose_qparams_affine,
+    choose_qparams_affine_with_min_max,
     dequantize_affine,
     quantize_affine,
 )
@@ -279,6 +280,44 @@ class TestQuantPrimitives(unittest.TestCase):
 
         self.assertTrue(torch.equal(scale, scale_ref))
         self.assertTrue(torch.equal(zero_point, zp_ref))
+
+    def test_choose_qparams_int1_rejects_symmetric(self):
+        input = torch.randn(4, 32)
+        min_val = input.amin(dim=-1)
+        max_val = input.amax(dim=-1)
+
+        for target_dtype in (torch.int1, torch.uint1):
+            for mapping_type in (
+                MappingType.SYMMETRIC,
+                MappingType.SYMMETRIC_NO_CLIPPING_ERR,
+            ):
+                with self.assertRaises(ValueError):
+                    choose_qparams_affine(
+                        input, mapping_type, (1, 32), target_dtype
+                    )
+                with self.assertRaises(ValueError):
+                    choose_qparams_affine_with_min_max(
+                        min_val, max_val, mapping_type, (1, 32), target_dtype
+                    )
+
+        # Unsigned multi-bit types cannot use SYMMETRIC_NO_CLIPPING_ERR (quant_min == 0)
+        # while SYMMETRIC remains valid.
+        with self.assertRaises(ValueError):
+            choose_qparams_affine(
+                input, MappingType.SYMMETRIC_NO_CLIPPING_ERR, (1, 32), torch.uint8
+            )
+        scale_u8, _ = choose_qparams_affine(
+            input, MappingType.SYMMETRIC, (1, 32), torch.uint8
+        )
+        self.assertTrue(torch.isfinite(scale_u8).all())
+
+        # Asymmetric mapping works normally for 1-bit dtypes.
+        for target_dtype in (torch.int1, torch.uint1):
+            scale, zp = choose_qparams_affine(
+                input, MappingType.ASYMMETRIC, (1, 32), target_dtype
+            )
+            self.assertTrue(torch.isfinite(scale).all())
+            self.assertTrue((scale > 0).all())
 
     @unittest.skipIf(is_fbcode(), "broken in fbcode")
     def test_choose_qparams_token_asym(self):
