@@ -258,6 +258,7 @@ class TestEmbeddingQuantizer(unittest.TestCase):
             for granularity in [PerGroup(32), PerGroup(128), PerAxis(0)]
             for mapping_type in [MappingType.SYMMETRIC, MappingType.ASYMMETRIC]
             for model_dtype in [torch.float32]
+            if not (weight_dtype == torch.int1 and mapping_type != MappingType.ASYMMETRIC)
         ],
         name_func=lambda f, _, params: f.__name__ + f"_{params.kwargs}",
     )
@@ -304,7 +305,7 @@ class TestEmbeddingQuantizer(unittest.TestCase):
                 scale_dtype=scale_dtype,
                 model_dtype=model_dtype,
             )
-            for weight_dtype in [getattr(torch, f"int{x}") for x in range(1, 9)]
+            for weight_dtype in [getattr(torch, f"int{x}") for x in range(2, 9)]
             for granularity in [PerGroup(32), PerGroup(128), PerAxis(0)]
             for mapping_type in [MappingType.SYMMETRIC, MappingType.ASYMMETRIC]
             for scale_dtype in [torch.float32, torch.bfloat16, torch.float16]

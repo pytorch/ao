@@ -84,10 +84,10 @@ def _get_accuracy_test_cases():
             if weight_mapping_type == MappingType.ASYMMETRIC:
                 return False
 
-        # SYMMETRIC_NO_CLIPPING_ERR does not work well with int1
+        # torch.int1 only supports ASYMMETRIC mapping
         if (
             weight_dtype == torch.int1
-            and weight_mapping_type == MappingType.SYMMETRIC_NO_CLIPPING_ERR
+            and weight_mapping_type != MappingType.ASYMMETRIC
         ):
             return False
 

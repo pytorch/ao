@@ -57,6 +57,42 @@ class TestIntxUnpackedToInt8Tensor(TestCase):
         error = compute_error(original, quantized)
         self.assertTrue(error > 20)
 
+    def test_int1_rejects_symmetric_and_allows_asymmetric(self):
+        for mapping_type in (
+            MappingType.SYMMETRIC,
+            MappingType.SYMMETRIC_NO_CLIPPING_ERR,
+        ):
+            with self.assertRaises(ValueError):
+                IntxWeightOnlyConfig(
+                    weight_dtype=torch.int1,
+                    granularity=PerGroup(32),
+                    mapping_type=mapping_type,
+                )
+            with self.assertRaises(ValueError):
+                Int8DynamicActivationIntxWeightConfig(
+                    weight_dtype=torch.int1,
+                    weight_granularity=PerGroup(32),
+                    weight_mapping_type=mapping_type,
+                )
+
+        # Default mapping_type is SYMMETRIC and must fail fast for torch.int1.
+        with self.assertRaises(ValueError):
+            IntxWeightOnlyConfig(weight_dtype=torch.int1, granularity=PerGroup(32))
+
+        torch.manual_seed(0)
+        lin = torch.nn.Linear(64, 32, bias=False).eval()
+        quantize_(
+            lin,
+            IntxWeightOnlyConfig(
+                weight_dtype=torch.int1,
+                granularity=PerGroup(32),
+                mapping_type=MappingType.ASYMMETRIC,
+            ),
+        )
+        dq = lin.weight.dequantize()
+        self.assertTrue(torch.isfinite(dq).all())
+        self.assertFalse((dq == 0).all())
+
     def test_conv2d(self):
         dtype = torch.bfloat16
         device = "cpu"
@@ -328,7 +364,7 @@ class TestIntxUnpackedToInt8Tensor(TestCase):
                 scale_dtype=scale_dtype,
                 model_dtype=model_dtype,
             )
-            for weight_dtype in list(getattr(torch, f"int{x}") for x in range(1, 9))
+            for weight_dtype in list(getattr(torch, f"int{x}") for x in range(2, 9))
             for group_size in [32, 64, 128]
             for mapping_type in [MappingType.SYMMETRIC]
             for scale_dtype in [torch.float32, torch.bfloat16, torch.float16]

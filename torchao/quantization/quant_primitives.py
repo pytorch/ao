@@ -1440,6 +1440,31 @@ def _choose_qparams_affine_dont_preserve_zero(
     )
 
 
+def _check_symmetric_qmin_qmax(
+    mapping_type: Union[MappingType, str],
+    quant_min: Union[int, float, bool],
+    quant_max: Union[int, float, bool],
+    target_dtype: Union[torch.dtype, TorchAODType],
+) -> None:
+    mapping_name = (
+        mapping_type.name if isinstance(mapping_type, MappingType) else mapping_type
+    )
+    if mapping_name == MappingType.SYMMETRIC.name:
+        if quant_max - quant_min < 2:
+            raise ValueError(
+                f"MappingType.SYMMETRIC requires at least 3 quantization levels "
+                f"(quant_max - quant_min >= 2), got [{quant_min}, {quant_max}] "
+                f"for target_dtype={target_dtype}. Use MappingType.ASYMMETRIC instead."
+            )
+    elif mapping_name == MappingType.SYMMETRIC_NO_CLIPPING_ERR.name:
+        if quant_min >= 0 or quant_max <= 0:
+            raise ValueError(
+                f"MappingType.SYMMETRIC_NO_CLIPPING_ERR requires quant_min < 0 < quant_max, "
+                f"got [{quant_min}, {quant_max}] for target_dtype={target_dtype}. "
+                f"Use MappingType.ASYMMETRIC instead."
+            )
+
+
 # TODO: lower this op to custom op library
 def choose_qparams_affine_with_min_max(
     min_val: torch.Tensor,
@@ -1489,6 +1514,7 @@ def choose_qparams_affine_with_min_max(
         mapping_type == MappingType.SYMMETRIC
         or mapping_type == MappingType.SYMMETRIC_NO_CLIPPING_ERR
     ):
+        _check_symmetric_qmin_qmax(mapping_type, quant_min, quant_max, target_dtype)
         # scales
         if mapping_type == MappingType.SYMMETRIC:
             max_val_pos = torch.max(-min_val_neg, max_val_pos)
@@ -1578,6 +1604,7 @@ def _choose_qparams_affine(
         mapping_type == MappingType.SYMMETRIC.name
         or mapping_type == MappingType.SYMMETRIC_NO_CLIPPING_ERR.name
     ):
+        _check_symmetric_qmin_qmax(mapping_type, quant_min, quant_max, target_dtype)
         # scales
         if mapping_type == MappingType.SYMMETRIC.name:
             max_val_pos = torch.max(-min_val_neg, max_val_pos)
