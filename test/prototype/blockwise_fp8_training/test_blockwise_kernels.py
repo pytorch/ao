@@ -24,7 +24,13 @@ from torchao.prototype.blockwise_fp8_training.kernels import (
     triton_fp8_gemm_1x128_128x1,
     triton_fp8_gemm_1x128_128x128,
 )
-from torchao.utils import is_MI300, is_MI350, is_ROCM, is_sm_at_least_90
+from torchao.utils import (
+    is_MI300,
+    is_MI350,
+    is_ROCM,
+    is_sm_at_least_89,
+    is_sm_at_least_90,
+)
 
 BLOCKWISE_SIZE_MNK = [
     # (128, 128, 128),
@@ -311,3 +317,54 @@ def test_triton_quantize_fp8_weight_quant_transposed_rhs(block_size: int):
         rtol=0,
         msg=f"Scales differ: max diff = {(triton_scale - ref_scale).abs().max().item()}",
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.skipif(
+    not (is_sm_at_least_89() or is_MI300() or is_MI350()),
+    reason="Requires FP8-capable GPU (CUDA SM89+, MI300, or MI350)",
+)
+@pytest.mark.skipif(is_ROCM(), reason="Blockwise FP8 GEMM has numerical issues on ROCm")
+@pytest.mark.skipif(
+    version.parse(triton.__version__) < version.parse("3.3.0"),
+    reason="Triton version < 3.3.0, test skipped",
+)
+@pytest.mark.parametrize("K", [64, 200, 300])
+def test_triton_fp8_gemm_non_divisible_k(K):
+    M, N, block_size = 256, 256, 128
+    k_blocks = triton.cdiv(K, block_size)
+
+    a_q = torch.full((M, K), 100.0, device="cuda", dtype=e4m3_dtype)
+    a_q[0, :] = 1.0
+    b_q = torch.ones((N, K), device="cuda", dtype=e4m3_dtype).T  # col-major (K, N)
+
+    # Distinct per-K-block reciprocal scales
+    k_scales = torch.arange(1, k_blocks + 1, device="cuda", dtype=torch.float32)
+    a_s = (
+        k_scales[:, None].expand(k_blocks, M).contiguous().T
+    )  # col-major (M, k_blocks)
+    b_s_1 = torch.ones((k_blocks, N), device="cuda", dtype=torch.float32)
+    b_s_128 = torch.ones(
+        (N // block_size, k_blocks), device="cuda", dtype=torch.float32
+    ).T  # col-major (k_blocks, N // block_size)
+
+    c_128x1 = triton_fp8_gemm_1x128_128x1(
+        a_q, b_q, a_s, b_s_1, block_size=block_size, out_dtype=torch.float32
+    )
+    c_128x128 = triton_fp8_gemm_1x128_128x128(
+        a_q, b_q, a_s, b_s_128, block_size=block_size, out_dtype=torch.float32
+    )
+
+    # Reference blockwise accumulation
+    ref = torch.zeros((M, N), device="cuda", dtype=torch.float32)
+    for kb in range(k_blocks):
+        k0 = kb * block_size
+        k1 = min(k0 + block_size, K)
+        ref += (
+            (a_q[:, k0:k1].float() @ b_q[k0:k1, :].float())
+            * a_s[:, kb : kb + 1]
+            * b_s_1[kb : kb + 1, :]
+        )
+
+    torch.testing.assert_close(c_128x1, ref, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(c_128x128, ref, rtol=1e-3, atol=1e-3)
