@@ -143,13 +143,13 @@ def _to_fp8_row_major_t(
     vals = vals * scale
     fp8_vals = tl.clamp(vals, min=fp8_dtype_min, max=fp8_dtype_max).to(output_dtype)
 
-    # write back in tranposed output tensor
+    # write back in transposed output tensor
     out_offs = (
         block_col_offs[:, None] * output_stride_row
         + block_row_offs[None, :] * output_stride_col
     )
-    out_mask = (block_row_offs[:, None] < output_num_rows) & (
-        block_col_offs[None, :] < output_num_cols
+    out_mask = (block_col_offs[:, None] < output_num_rows) & (
+        block_row_offs[None, :] < output_num_cols
     )
     tl.store(out_ptr + out_offs, fp8_vals.trans(1, 0), mask=out_mask)
 

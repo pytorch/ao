@@ -88,14 +88,17 @@ def test_fp8_hp_to_fp8_row_major(input_shape: tuple[int, int], algo: KernelAlgor
 )
 @pytest.mark.parametrize(
     "input_shape",
-    [(2, 4), (32, 16), (512, 512)],
+    [(2, 4), (32, 16), (32, 256), (256, 32), (37, 150), (150, 37), (512, 512)],
 )
 def test_fp8_hp_to_fp8_row_major_t(input_shape: tuple[int, int], algo: KernelAlgorithm):
     assert torch.cuda.is_available()
     device = "cuda"
-    input_bf16 = torch.tensor(
-        [[1, 2, 3], [4, 5, 6]], dtype=torch.bfloat16, device=device
+    # Fix amax to 28.0 so scale = 448.0 / 28.0 = 16.0 (exact power of 2 in bf16/fp32),
+    # avoiding unrelated bf16-vs-fp32 scalar-promotion rounding drift across Triton versions.
+    input_bf16 = torch.randn(input_shape, dtype=torch.bfloat16, device=device).clamp(
+        -20.0, 20.0
     )
+    input_bf16[0, 0] = 28.0
     x_bf16 = input_bf16.clone().detach().to(device)
     y_bf16 = input_bf16.clone().detach().to(device)
 
@@ -139,7 +142,7 @@ def test_fp8_hp_to_fp8_row_major_t(input_shape: tuple[int, int], algo: KernelAlg
 
     # assert that error is raised when input tensor is not contiguous
     with pytest.raises(AssertionError, match="tensor must be contiguous"):
-        hp_to_fp8_row_major(
+        hp_to_fp8_row_major_t(
             y_bf16.t(),  # transpose so tensor memory layout is no longer contiguous
             torch.float8_e4m3fn,
             LinearMMConfig(),
