@@ -60,6 +60,7 @@ from torchao.testing._mxfp8_test_utils import (
 from torchao.utils import (
     is_cuda_version_at_least,
     is_MI350,
+    is_sm_at_least_89,
     is_sm_at_least_100,
 )
 
@@ -581,6 +582,47 @@ def test_triton_mxfp8_dequant_dim0(M, K, orig_dtype):
     )
     hp_t = triton_mxfp8_dequant_dim0(x_data, x_scales, orig_dtype, block_size)
     torch.testing.assert_close(hp_t, hp_ref, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not has_triton(), reason="unsupported without triton")
+@pytest.mark.skipif(
+    not is_sm_at_least_89() and not is_MI350(),
+    reason="Requires CUDA capability 8.9 or greater or ROCm gfx950 or greater.",
+)
+@pytest.mark.parametrize("orig_dtype", (torch.bfloat16, torch.float32))
+def test_triton_mxfp8_dequant_dim0_non_contiguous(orig_dtype):
+    torch.manual_seed(0)
+    M, K, block_size = 64, 128, 32
+    e4m3_c = torch.randn(M, K, device="cuda", dtype=orig_dtype).to(torch.float8_e4m3fn)
+    scales_c = torch.randint(
+        125, 130, (M, K // block_size), device="cuda", dtype=torch.uint8
+    )
+    ref = triton_mxfp8_dequant_dim0(e4m3_c, scales_c, orig_dtype, block_size)
+
+    # Transposed 2D e4m3_data view (column-major strides)
+    e4m3_t = e4m3_c.T.contiguous().T
+    assert not e4m3_t.is_contiguous()
+    out_t_data = triton_mxfp8_dequant_dim0(e4m3_t, scales_c, orig_dtype, block_size)
+    assert out_t_data.is_contiguous()
+    torch.testing.assert_close(out_t_data, ref, rtol=0, atol=0)
+
+    # Column-sliced 2D e4m3_data view
+    parent = torch.full((M, 256), 100.0, device="cuda", dtype=torch.float8_e4m3fn)
+    parent[:, :K] = e4m3_c
+    e4m3_slice = parent[:, :K]
+    assert not e4m3_slice.is_contiguous()
+    out_slice = triton_mxfp8_dequant_dim0(e4m3_slice, scales_c, orig_dtype, block_size)
+    torch.testing.assert_close(out_slice, ref, rtol=0, atol=0)
+
+    # Transposed 2D e8m0_scales view
+    scales_t = scales_c.T.contiguous().T
+    assert not scales_t.is_contiguous()
+    out_t_scale = triton_mxfp8_dequant_dim0(e4m3_c, scales_t, orig_dtype, block_size)
+    torch.testing.assert_close(out_t_scale, ref, rtol=0, atol=0)
+
+    # Both data and scales non-contiguous
+    out_both = triton_mxfp8_dequant_dim0(e4m3_t, scales_t, orig_dtype, block_size)
+    torch.testing.assert_close(out_both, ref, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")

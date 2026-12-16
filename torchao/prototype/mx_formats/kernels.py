@@ -206,8 +206,11 @@ if has_triton_package():
 
         # Input shape must be 2D.
         orig_shape = e4m3_data.shape
-        e4m3_data = e4m3_data.reshape(-1, orig_shape[-1])
-        out_buffer = torch.empty_like(e4m3_data, dtype=out_dtype)
+        e4m3_data = e4m3_data.reshape(-1, orig_shape[-1]).contiguous()
+        e8m0_scales = e8m0_scales.contiguous()
+        out_buffer = torch.empty(
+            e4m3_data.shape, dtype=out_dtype, device=e4m3_data.device
+        )
         out_dtype_tl = tl.bfloat16 if out_dtype == torch.bfloat16 else tl.float32
 
         grid = lambda META: (
