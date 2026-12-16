@@ -10,9 +10,9 @@ from torchao.float8.float8_scaling_utils import hp_tensor_to_float8_dynamic
 from torchao.float8.float8_training_tensor import LinearMMConfig
 from torchao.float8.float8_utils import is_row_major
 from torchao.prototype.float8nocompile.kernels.fp8_dynamic_tensorwise import (
-    _hp_tensor_to_scale,
     FP8_DTYPE_MAP,
     KernelAlgorithm,
+    _hp_tensor_to_scale,
     hp_to_fp8_col_major,
     hp_to_fp8_col_major_t,
     hp_to_fp8_col_major_t_and_non_t,

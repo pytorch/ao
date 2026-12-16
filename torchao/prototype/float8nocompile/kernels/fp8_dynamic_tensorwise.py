@@ -471,9 +471,7 @@ def _amax_atomic(
     block_start = block_id * BLOCK_SIZE
     block_offs = block_start + tl.arange(0, BLOCK_SIZE)
     block_mask = block_offs < num_elements
-    vals = tl.load(input_ptr + block_offs, mask=block_mask, other=0.0).to(
-        input_dtype
-    )
+    vals = tl.load(input_ptr + block_offs, mask=block_mask, other=0.0).to(input_dtype)
     block_amax = tl.max(tl.abs(vals))
     # AMD GPUs need relaxed semantics for better performance
     if tl.constexpr(torch.version.hip is not None):
@@ -516,9 +514,7 @@ def _amax_reduction(
     block_start = block_id * BLOCK_SIZE
     block_offs = block_start + tl.arange(0, BLOCK_SIZE)
     block_mask = block_offs < num_elements
-    vals = tl.load(input_ptr + block_offs, mask=block_mask, other=0.0).to(
-        input_dtype
-    )
+    vals = tl.load(input_ptr + block_offs, mask=block_mask, other=0.0).to(input_dtype)
     block_amax = tl.max(tl.abs(vals))
     tl.store(block_amaxes_ptr + block_id, block_amax)
 
