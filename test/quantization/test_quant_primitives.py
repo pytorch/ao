@@ -18,6 +18,7 @@ from torchao.quantization.quant_primitives import (
     _choose_qparams_and_quantize_scale_only_sinq,
     _choose_scale_float8,
     _ClampSTE,
+    _dequantize_affine_float8,
     _fake_quantize_affine,
     _fake_quantize_affine_cachemask,
     _maybe_expand_scale_to_tensor_shape,
@@ -1027,6 +1028,25 @@ class TestQuantPrimitives(unittest.TestCase):
 
         assert scale.shape == (B, 1, N)
         assert data.shape == (B, K, N)
+
+    def test_float8_all_zero_block_has_positive_scale(self):
+        hp_tensor = torch.randn(4, 8, dtype=torch.float32)
+        hp_tensor[1].zero_()
+        hp_tensor[3].zero_()
+        block_size = (1, 8)
+        for hp_dtype in (torch.float32, torch.bfloat16, torch.float16):
+            tensor = hp_tensor.to(hp_dtype)
+            scale = _choose_scale_float8(
+                tensor,
+                float8_dtype=torch.float8_e4m3fn,
+                block_size=block_size,
+            )
+            self.assertTrue((scale > 0).all())
+            qdata = _quantize_affine_float8(tensor, scale, torch.float8_e4m3fn)
+            dequantized = _dequantize_affine_float8(qdata, scale)
+            self.assertFalse(torch.isnan(dequantized).any())
+            self.assertTrue((dequantized[1] == 0).all())
+            self.assertTrue((dequantized[3] == 0).all())
 
 
 if __name__ == "__main__":
