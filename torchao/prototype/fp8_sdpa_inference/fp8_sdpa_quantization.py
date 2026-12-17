@@ -69,9 +69,9 @@ def qkv_phase1_kernel(
     Grid: (B, H, num_chunks)
     Each block processes chunk_size * D elements.
     """
-    pid_b = tl.program_id(axis=0)
-    pid_h = tl.program_id(axis=1)
-    pid_chunk = tl.program_id(axis=2)
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_h = tl.program_id(axis=1).to(tl.int64)
+    pid_chunk = tl.program_id(axis=2).to(tl.int64)
 
     # Compute the S range for this chunk
     s_start = pid_chunk * chunk_size
@@ -197,9 +197,9 @@ def qkv_phase2_kernel(
     Phase 2: Quantize using precomputed scales.
     Grid: (B, H, num_chunks)
     """
-    pid_b = tl.program_id(axis=0)
-    pid_h = tl.program_id(axis=1)
-    pid_chunk = tl.program_id(axis=2)
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_h = tl.program_id(axis=1).to(tl.int64)
+    pid_chunk = tl.program_id(axis=2).to(tl.int64)
 
     # Load scales for this head
     scale_idx = pid_b * H + pid_h
@@ -375,9 +375,9 @@ def q_phase1_kernel(
     Phase 1: Compute partial max for a single tensor.
     Grid: (B, H, num_chunks)
     """
-    pid_b = tl.program_id(axis=0)
-    pid_h = tl.program_id(axis=1)
-    pid_chunk = tl.program_id(axis=2)
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_h = tl.program_id(axis=1).to(tl.int64)
+    pid_chunk = tl.program_id(axis=2).to(tl.int64)
 
     s_start = pid_chunk * chunk_size
     s_end = tl.minimum(s_start + chunk_size, S)
@@ -461,9 +461,9 @@ def q_phase2_kernel(
     Phase 2: Quantize a single tensor using precomputed scale.
     Grid: (B, H, num_chunks)
     """
-    pid_b = tl.program_id(axis=0)
-    pid_h = tl.program_id(axis=1)
-    pid_chunk = tl.program_id(axis=2)
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_h = tl.program_id(axis=1).to(tl.int64)
+    pid_chunk = tl.program_id(axis=2).to(tl.int64)
 
     scale_idx = pid_b * H + pid_h
     scale = tl.load(scale_ptr + scale_idx)
@@ -593,9 +593,9 @@ def kv_phase1_kernel(
     Phase 1: Compute partial max for K and V tensors.
     Grid: (B, H, num_chunks)
     """
-    pid_b = tl.program_id(axis=0)
-    pid_h = tl.program_id(axis=1)
-    pid_chunk = tl.program_id(axis=2)
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_h = tl.program_id(axis=1).to(tl.int64)
+    pid_chunk = tl.program_id(axis=2).to(tl.int64)
 
     s_start = pid_chunk * chunk_size
     s_end = tl.minimum(s_start + chunk_size, S)
@@ -698,9 +698,9 @@ def kv_phase2_kernel(
     Phase 2: Quantize K and V using precomputed scales.
     Grid: (B, H, num_chunks)
     """
-    pid_b = tl.program_id(axis=0)
-    pid_h = tl.program_id(axis=1)
-    pid_chunk = tl.program_id(axis=2)
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_h = tl.program_id(axis=1).to(tl.int64)
+    pid_chunk = tl.program_id(axis=2).to(tl.int64)
 
     scale_idx = pid_b * H + pid_h
     k_scale = tl.load(k_scale_ptr + scale_idx)
