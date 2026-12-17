@@ -239,5 +239,104 @@ class TestFP8SDPAInference(TestCase):
         self.assertFalse(torch.isnan(out).any())
 
 
+class TestFP8SDPAInferenceInt64Offsets(TestCase):
+    """Regression tests for int32 pointer-offset overflow in fp8_sdpa_quantization.py.
+
+    With B=17, H=8, S=131072, D=128, stride_b = H * S * D = 134,217,728, so
+    (B - 1) * stride_b == 2**31. Computing pid_b * stride_b in int32 wraps to
+    -2**31 and accesses out-of-bounds memory.
+    """
+
+    B, H, S, D = 17, 8, 131072, 128
+
+    def _skip_unless_ready(self, min_gib: float):
+        from torch.utils._triton import has_triton
+
+        if not torch.cuda.is_available() or not has_triton():
+            self.skipTest("Requires CUDA and Triton")
+        if torch.cuda.get_device_capability() < (8, 9):
+            self.skipTest("Requires SM >= 8.9 for native float8e4nv")
+        torch.cuda.empty_cache()
+        free_bytes, _ = torch.cuda.mem_get_info()
+        if free_bytes < int(min_gib * 1024**3):
+            self.skipTest(
+                f"Requires >= {min_gib:.1f} GiB free CUDA memory, "
+                f"got {free_bytes / 1024**3:.2f} GiB"
+            )
+
+    @torch.no_grad()
+    def test_fp8_sdpa_quantize_func_int64_offset(self):
+        self._skip_unless_ready(12.0)
+        from torchao.prototype.fp8_sdpa_inference.fp8_sdpa_quantization import (
+            fp8_sdpa_quantize_func,
+        )
+
+        # Share read-only input across q/k/v (~10.6 GiB peak vs ~19 GiB)
+        x = torch.ones(
+            (self.B, self.H, self.S, self.D), dtype=torch.bfloat16, device="cuda"
+        )
+        x[-1, -1, -1, -1] = 2.0
+        q_fp8, k_fp8, v_fp8, qd, kd, vd = fp8_sdpa_quantize_func(x, x, x)
+        torch.cuda.synchronize()
+        for out_fp8, descale in ((q_fp8, qd), (k_fp8, kd), (v_fp8, vd)):
+            self.assertEqual(out_fp8.shape, x.shape)
+            torch.testing.assert_close(
+                descale[0], torch.full_like(descale[0], 1.0 / 448.0)
+            )
+            torch.testing.assert_close(
+                descale[-1, -1], torch.tensor(2.0 / 448.0, device="cuda")
+            )
+            self.assertEqual(out_fp8[0, 0, 0, 0].float().item(), 448.0)
+            self.assertEqual(out_fp8[-1, -1, 0, 0].float().item(), 224.0)
+            self.assertEqual(out_fp8[-1, -1, -1, -1].float().item(), 448.0)
+
+    @torch.no_grad()
+    def test_q_and_kv_quantize_func_int64_offset(self):
+        self._skip_unless_ready(10.0)
+        from torchao.prototype.fp8_sdpa_inference.fp8_sdpa_quantization import (
+            kv_quantize_func,
+            q_quantize_func,
+        )
+
+        x = torch.ones(
+            (self.B, self.H, self.S, self.D), dtype=torch.bfloat16, device="cuda"
+        )
+        x[-1, -1, -1, -1] = 2.0
+        q_fp8, qd = q_quantize_func(x)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(qd[0], torch.full_like(qd[0], 1.0 / 448.0))
+        torch.testing.assert_close(qd[-1, -1], torch.tensor(2.0 / 448.0, device="cuda"))
+        self.assertEqual(q_fp8[-1, -1, 0, 0].float().item(), 224.0)
+        self.assertEqual(q_fp8[-1, -1, -1, -1].float().item(), 448.0)
+        del q_fp8, qd
+
+        k_fp8, v_fp8, kd, vd = kv_quantize_func(x, x)
+        torch.cuda.synchronize()
+        for out_fp8, descale in ((k_fp8, kd), (v_fp8, vd)):
+            torch.testing.assert_close(
+                descale[-1, -1], torch.tensor(2.0 / 448.0, device="cuda")
+            )
+            self.assertEqual(out_fp8[-1, -1, 0, 0].float().item(), 224.0)
+            self.assertEqual(out_fp8[-1, -1, -1, -1].float().item(), 448.0)
+
+    @torch.no_grad()
+    def test_q_quantize_func_chunk_elements_int64(self):
+        self._skip_unless_ready(8.0)
+        from torchao.prototype.fp8_sdpa_inference.fp8_sdpa_quantization import (
+            q_quantize_func,
+        )
+
+        # chunk_elements = 16_777_216 * 128 == 2**31 wraps in int32 when num_chunks=1
+        x = torch.ones((1, 1, 16_777_216, 128), dtype=torch.bfloat16, device="cuda")
+        x[0, 0, -1, -1] = 2.0
+        x_fp8, descale = q_quantize_func(x, num_chunks=1)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            descale[0, 0], torch.tensor(2.0 / 448.0, device="cuda")
+        )
+        self.assertEqual(x_fp8[0, 0, 0, 0].float().item(), 224.0)
+        self.assertEqual(x_fp8[0, 0, -1, -1].float().item(), 448.0)
+
+
 if __name__ == "__main__":
     run_tests()
