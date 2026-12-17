@@ -343,6 +343,21 @@ class TestQuantizedTraining(TestCase):
             optim.zero_grad()
 
 
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_scaled_int8_mm_single_row(self):
+        from torchao.prototype.quantized_training.int8_mm import scaled_int8_mm
+
+        A = torch.randint(-127, 128, (1, 129), device="cuda", dtype=torch.int8)
+        B = torch.randint(-127, 128, (129, 257), device="cuda", dtype=torch.int8)
+        row_scale = torch.rand(1, device="cuda")
+        col_scale = torch.rand(257, device="cuda")
+
+        out = scaled_int8_mm(A, B, row_scale, col_scale)
+        expected = (A.float() @ B.float()) * row_scale[:, None] * col_scale
+
+        torch.testing.assert_close(out, expected)
+
+
 _FSDP_WORLD_SIZE = 2
 
 
