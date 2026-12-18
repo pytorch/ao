@@ -311,3 +311,12 @@ def test_triton_quantize_fp8_weight_quant_transposed_rhs(block_size: int):
         rtol=0,
         msg=f"Scales differ: max diff = {(triton_scale - ref_scale).abs().max().item()}",
     )
+
+
+def test_torch_blockwise_scale_weight_quant_fp16_zero_block():
+    x = torch.zeros(256, 256, dtype=torch.float16)
+    x[128:, 128:] = torch.randn(128, 128, dtype=torch.float16)
+    q, s = torch_blockwise_scale_weight_quant(x, tile_size=128)
+    assert not q.float().isnan().any()
+    assert torch.isfinite(s).all()
+    assert (s > 0).all()

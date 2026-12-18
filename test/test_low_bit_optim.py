@@ -31,10 +31,12 @@ if common_utils.SEED is None:
 
 from packaging.version import Version
 from torchao import optim
+from torchao.optim.subclass_fp8 import quantize_fp8
 from torchao.optim.quant_utils import (
     _fp32_to_bf16_sr,
     quantize_4bit_with_qmap,
     quantize_8bit_with_qmap,
+    scale_tensor,
 )
 from torchao.optim.subclass_4bit import OptimState4bit
 from torchao.optim.subclass_8bit import OptimState8bit
@@ -157,6 +159,33 @@ class TestQuantize(TestCase):
         finally:
             if created_pg:
                 dist.destroy_process_group()
+
+
+    def test_fp16_zero_block_no_nan_and_dtype_preserved(self):
+        from torchao.quantization.utils import dynamically_quantize_per_channel
+
+        x_fp16 = torch.zeros(2, 256, dtype=torch.float16)
+        codes, fp8_scale = quantize_fp8(x_fp16, block_size=256)
+        assert not codes.float().isnan().any()
+        assert (fp8_scale > 0).all()
+
+        scaled, st_scale = scale_tensor(x_fp16, block_size=256)
+        assert not scaled.isnan().any()
+        assert (st_scale > 0).all()
+
+        # BF16/FP32/FP64 scale dtypes must remain unchanged.
+        for dt in (torch.bfloat16, torch.float32, torch.float64):
+            x = torch.randn(2, 256, dtype=dt)
+            _, s1 = scale_tensor(x, block_size=256)
+            assert s1.dtype == dt
+            _, s2 = quantize_fp8(x, block_size=256)
+            assert s2.dtype == dt
+
+        q_int8, pc_scale, _ = dynamically_quantize_per_channel(
+            x_fp16, -128, 127, torch.int8
+        )
+        assert (pc_scale > 0).all()
+        assert torch.equal(q_int8, torch.zeros_like(q_int8))
 
 
 class TestOptim(TestCase):

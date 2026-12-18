@@ -67,7 +67,11 @@ def scale_tensor(input: Tensor, block_size: int):
 
     # section 2.1 from https://arxiv.org/abs/2110.02861
     input = input.view(-1, block_size)
-    scale = input.abs().amax(-1).clip(1e-12)
+    amax = input.abs().amax(-1)
+    # 1e-12 underflows to 0.0 in fp16; upcast fp16 amax to fp32 before clipping.
+    if amax.dtype == torch.float16:
+        amax = amax.float()
+    scale = amax.clip(1e-12)
     input = input / scale.view(-1, 1)
     return input.view(shape), scale
 

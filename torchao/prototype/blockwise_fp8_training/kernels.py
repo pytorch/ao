@@ -1091,7 +1091,7 @@ def torch_blockwise_scale_act_quant_rhs(
         amax = torch.abs(x_col).max(dim=1, keepdim=True)[0]  # (num_blocks_m, 1)
 
         # Clamp to avoid division by zero
-        amax = torch.clamp(amax, min=eps).to(torch.float64)
+        amax = torch.clamp(amax.to(torch.float64), min=eps)
 
         # Compute scales
         scale = (max_fp8_e4m3 / amax).to(torch.float32)  # (num_blocks_m, 1)
