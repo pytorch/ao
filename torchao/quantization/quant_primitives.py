@@ -2235,6 +2235,8 @@ def _choose_scale_float8(
     if hp_value_lb is not None or hp_value_ub is not None:
         max_abs = torch.clamp(max_abs, min=hp_value_lb, max=hp_value_ub)
     scale = max_abs / quant_max
+    # All-zero blocks would otherwise produce a zero scale and NaN on quantize.
+    scale = scale.clamp(min=torch.finfo(tensor.dtype).smallest_normal)
     # Reshape scale back to match the expected output shape
     # The scale tensor should have the same shape as the input divided by block_size
     output_shape = [

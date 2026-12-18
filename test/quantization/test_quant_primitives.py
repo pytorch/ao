@@ -1005,6 +1005,20 @@ class TestQuantPrimitives(unittest.TestCase):
         torch.testing.assert_close(scale, ref_scale, atol=0, rtol=0)
         torch.testing.assert_close(data.float(), ref_data.float(), atol=0, rtol=0)
 
+    def test_float8_scale_floor_prevents_nan_on_zero_blocks(self):
+        hp_tensor = torch.randn(4, 64, dtype=torch.float)
+        hp_tensor[1] = 0
+        scale = _choose_scale_float8(
+            hp_tensor,
+            float8_dtype=torch.float8_e4m3fn,
+            block_size=(1, 64),
+        )
+        data = _quantize_affine_float8(hp_tensor, scale, torch.float8_e4m3fn)
+
+        self.assertFalse(torch.isnan(data.float()).any())
+        self.assertGreater(scale[1].item(), 0)
+        self.assertTrue(torch.equal(data.float()[1], torch.zeros(64)))
+
     def test_float8_rowwise_scaling_3d_weight_axis_1(self):
         """
         Test scaling a weight with shape (B, K, N) and row-major memory layout
