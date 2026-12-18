@@ -176,7 +176,7 @@ def dynamically_quantize_per_channel(x, quant_min, quant_max, target_dtype):
 
     assert x.dim() == 2, "only support 2d Tensors"
 
-    eps = torch.finfo(torch.float32).smallest_normal
+    eps = torch.finfo(x.dtype).smallest_normal
     block_size = (1, x.shape[1])
     zero_point_dtype = torch.int64
 
