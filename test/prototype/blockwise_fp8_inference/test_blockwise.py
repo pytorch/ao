@@ -55,3 +55,22 @@ def test_blockwise_fp8_gemm(M, N, K, dtype):
     print(f"Relative Error: {error.item():.6f}")
 
     assert error < 0.1, "Quantize gemm error is too high"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.skipif(
+    version.parse(triton.__version__) < version.parse("3.3.0"),
+    reason="Triton version < 3.3.0, test skipped",
+)
+def test_fp8_blockwise_act_quant_e5m2_range():
+    """Verify float8_e5m2 uses finfo(dtype).max (57344.0) instead of hardcoded 448.0."""
+    x = torch.zeros(1, 128, dtype=torch.float32, device="cuda")
+    x[0, 0] = 1.0
+    x[0, 1] = 1e-8
+    y, s = fp8_blockwise_act_quant(x, block_size=128, dtype=torch.float8_e5m2)
+    e5m2_max = torch.finfo(torch.float8_e5m2).max
+    torch.testing.assert_close(s, torch.tensor([[1.0 / e5m2_max]], device="cuda"))
+    assert y[0, 0].float().item() == e5m2_max
+    deq = y.float() * s
+    assert deq[0, 1].item() > 0.0
+    torch.testing.assert_close(deq[0, 1], x[0, 1], rtol=0.25, atol=0.0)
