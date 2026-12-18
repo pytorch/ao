@@ -706,5 +706,46 @@ class AffineFakeQuantizeQATEndToEndTest(unittest.TestCase):
         )
 
 
+class PT2EChooseQparamsDefaultEpsTest(unittest.TestCase):
+    def test_default_eps_uses_smallest_normal_and_preserves_small_activations(self):
+        from torchao.quantization.pt2e._affine_quantization import (
+            choose_qparams_affine,
+            choose_qparams_affine_with_min_max,
+            quantize_affine,
+        )
+
+        # Direct-input path: BF16 / FP16 small activations must not collapse to zero.
+        for dtype in (torch.bfloat16, torch.float16):
+            torch.manual_seed(0)
+            x = torch.randn(16, 64, dtype=dtype) * 1e-4
+            for mapping in (MappingType.SYMMETRIC, MappingType.ASYMMETRIC):
+                scale, zp = choose_qparams_affine(
+                    x, mapping, (1, 64), torch.int8
+                )
+                q = quantize_affine(x, (1, 64), scale, zp, torch.int8)
+                self.assertGreater(q.abs().max().item(), 10)
+                self.assertTrue(torch.isfinite(scale).all())
+
+        # Mixed scale_dtype=(fp32 input, fp16 scale): default eps respects fp16 smallest_normal.
+        zero_fp32 = torch.zeros(4, 16, dtype=torch.float32)
+        s_mixed, _ = choose_qparams_affine(
+            zero_fp32, MappingType.SYMMETRIC, (1, 16), torch.int8, scale_dtype=torch.float16
+        )
+        self.assertTrue((s_mixed == torch.finfo(torch.float16).smallest_normal).all())
+
+        # min_val/max_val overload and explicit eps precedence.
+        min_v = torch.full((4,), -1e-4, dtype=torch.bfloat16)
+        max_v = torch.full((4,), 1e-4, dtype=torch.bfloat16)
+        s_mm, _ = choose_qparams_affine_with_min_max(
+            min_v, max_v, MappingType.SYMMETRIC, (1, 16), torch.int8
+        )
+        self.assertLess(s_mm.max().item(), 1e-5)
+
+        s_explicit, _ = choose_qparams_affine_with_min_max(
+            min_v, max_v, MappingType.SYMMETRIC, (1, 16), torch.int8, eps=1e-2
+        )
+        self.assertTrue(torch.allclose(s_explicit, torch.full_like(s_explicit, 1e-2)))
+
+
 if __name__ == "__main__":
     unittest.main()
