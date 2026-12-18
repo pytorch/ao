@@ -153,10 +153,12 @@ class CPUOffloadOptimizer(Optimizer):
     def param_groups(self):
         # each param group will only has 1 parameter
         # TODO: we might want to return the original param_groups instead.
-        return sum(
-            (optim.param_groups for optim in self.optim_dict.values()),
-            start=self.d_param_groups,
+        param_groups = (
+            list(self.d_opt.param_groups) if self.d_opt is not None else []
         )
+        for optim in self.optim_dict.values():
+            param_groups.extend(optim.param_groups)
+        return param_groups
 
     def state_dict(self):
         state_dict = {
