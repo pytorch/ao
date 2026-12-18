@@ -41,7 +41,7 @@ def _build_act_quant_kernel() -> Optional[Callable]:
 
     @triton.jit
     def _fp8_blockwise_act_quant_kernel_impl(
-        x_ptr, y_ptr, s_ptr, BLOCK_SIZE: tl.constexpr
+        x_ptr, y_ptr, s_ptr, BLOCK_SIZE: tl.constexpr, FP8_MAX: tl.constexpr
     ):
         """
         Quantizes the input tensor `x_ptr` and stores the result in `y_ptr` and the scaling factor in `s_ptr`.
@@ -51,6 +51,7 @@ def _build_act_quant_kernel() -> Optional[Callable]:
             y_ptr (triton.Pointer): Pointer to the output tensor where quantized values will be stored.
             s_ptr (triton.Pointer): Pointer to the output tensor where scaling factors will be stored.
             BLOCK_SIZE (tl.constexpr): The size of the block to be processed by each program instance.
+            FP8_MAX (tl.constexpr): Maximum representable finite value for the target FP8 dtype.
 
         Returns:
             None
@@ -58,7 +59,7 @@ def _build_act_quant_kernel() -> Optional[Callable]:
         pid = tl.program_id(axis=0)
         offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         x = tl.load(x_ptr + offs).to(tl.float32)
-        s = tl.max(tl.abs(x)) / 448.0
+        s = tl.max(tl.abs(x)) / FP8_MAX
         y = x / s
         y = y.to(y_ptr.dtype.element_ty)
         tl.store(y_ptr + offs, y)
@@ -101,5 +102,6 @@ def fp8_blockwise_act_quant(
     y = torch.empty_like(x, dtype=dtype)
     s = x.new_empty(*x.size()[:-1], x.size(-1) // block_size, dtype=torch.float32)
     grid = lambda meta: (triton.cdiv(x.numel(), meta["BLOCK_SIZE"]),)
-    kernel[grid](x, y, s, BLOCK_SIZE=block_size)
+    fp8_max = torch.finfo(dtype).max
+    kernel[grid](x, y, s, BLOCK_SIZE=block_size, FP8_MAX=fp8_max)
     return y, s
