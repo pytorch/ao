@@ -221,7 +221,10 @@ def _choose_qparams_affine(
         if zero_point_dtype is None:
             zero_point_dtype = input.dtype
         if eps is None:
-            eps = torch.finfo(input.dtype).eps
+            eps = max(
+                torch.finfo(input.dtype).smallest_normal,
+                torch.finfo(scale_dtype).smallest_normal,
+            )
 
         assert len(block_size) == input.dim(), (
             f"Got input dim:{input.dim()}, block_size: {block_size}"
@@ -246,7 +249,10 @@ def _choose_qparams_affine(
         if zero_point_dtype is None:
             zero_point_dtype = min_val.dtype
         if eps is None:
-            eps = torch.finfo(min_val.dtype).eps
+            eps = max(
+                torch.finfo(min_val.dtype).smallest_normal,
+                torch.finfo(scale_dtype).smallest_normal,
+            )
 
     if preserve_zero:
         min_val_neg = torch.min(min_val, torch.zeros_like(min_val))
