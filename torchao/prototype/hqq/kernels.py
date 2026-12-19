@@ -152,7 +152,6 @@ def init_to_zero(name):
 
 
 MIXED_MM_HEURISTICS = {
-    "EVEN_K": lambda args: args["K"] % (args["BLOCK_K"] * args["SPLIT_K"]) == 0,
     "BLOCK_K": lambda args: min(args["BLOCK_K"], args["QGROUP_SIZE"])
     if not args["TRANSPOSED"]
     else args["BLOCK_K"],
@@ -162,6 +161,7 @@ MIXED_MM_HEURISTICS = {
     "SPLIT_K": lambda args: 1
     if args["IS_BFLOAT16"]
     else args["SPLIT_K"],  # atomic add not supported for bfloat16
+    "EVEN_K": lambda args: args["K"] % (args["BLOCK_K"] * args["SPLIT_K"]) == 0,
 }
 
 
@@ -291,40 +291,45 @@ def _mixed_mm_kernel(
     # group idx is given by K // QGROUP_SIZE
 
     if not TRANSPOSED:
-        offsets_scale_n = (
-            pid_n * stride_scale_n * BLOCK_N + tl.arange(0, BLOCK_N) * stride_scale_n
-        )
+        offsets_scale_n = rbn * stride_scale_n
     else:
-        scale_offset_k = pid_n * BLOCK_N * stride_scale_k // QGROUP_SIZE
-        offsets_scale_n = tl.arange(0, BLOCK_K) * stride_scale_n
+        scale_offset_k = (pid_n * BLOCK_N // QGROUP_SIZE) * stride_scale_k
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=acc_dtype)
     for k in range(0, tl.cdiv(K, BLOCK_K * SPLIT_K)):
+        k_step = k * (BLOCK_K * SPLIT_K)
+        k_start = k_step + pid_z * BLOCK_K
+        if not TRANSPOSED:
+            scale_offset_k = (k_start // QGROUP_SIZE) * stride_scale_k
+            scale_mask = k_start < K
+        else:
+            rsk = k_start + tl.arange(0, BLOCK_K)
+            offsets_scale_n = rsk * stride_scale_n
+            scale_mask = rsk < K
+
         if EVEN_K:
             a = tl.load(A)
             qb = tl.load(B)
+            scales = tl.load(scales_ptr + offsets_scale_n + scale_offset_k)
+            zeros = tl.load(zeros_ptr + offsets_scale_n + scale_offset_k)
         else:
-            k_remaining_a = K - k * (BLOCK_K * SPLIT_K)
+            k_remaining = K - k_step
+            k_mask = rak < k_remaining
+            a = tl.load(A, mask=k_mask[None, :], other=0.0)
             if not TRANSPOSED:
-                k_remaining_b = (
-                    K - k * (BLOCK_K * SPLIT_K) // 2
-                )  # Note the division by 2
+                qb = tl.load(B, mask=rbk[:, None] < k_remaining // 2, other=0)
             else:
-                k_remaining_b = K - k * (BLOCK_K * SPLIT_K)  # = k_remaining_a
-
-            _0 = tl.zeros((1, 1), dtype=C.dtype.element_ty)
-            a = tl.load(A, mask=rak[None, :] < k_remaining_a, other=_0)
-            qb = tl.load(B, mask=rbk[:, None] < k_remaining_b, other=_0)
-
-        if not TRANSPOSED:
-            scale_offset_k = k * BLOCK_K * SPLIT_K * stride_scale_k // QGROUP_SIZE
-        else:
-            offsets_scale_n = (
-                k * stride_scale_n * BLOCK_K + tl.arange(0, BLOCK_K) * stride_scale_n
+                qb = tl.load(B, mask=k_mask[None, :], other=0)
+            scales = tl.load(
+                scales_ptr + offsets_scale_n + scale_offset_k,
+                mask=scale_mask,
+                other=0.0,
             )
-
-        scales = tl.load(scales_ptr + offsets_scale_n + scale_offset_k)
-        zeros = tl.load(zeros_ptr + offsets_scale_n + scale_offset_k)
+            zeros = tl.load(
+                zeros_ptr + offsets_scale_n + scale_offset_k,
+                mask=scale_mask,
+                other=0.0,
+            )
 
         # Unpack qweights -- h/t jlebar!
         _4_i8 = tl.full((1,), 4, dtype=tl.int8)
