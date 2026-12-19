@@ -114,10 +114,14 @@ def _build_blockwise_fp8_gemm_op() -> Optional[Callable]:
         assert a_s.is_contiguous()
         assert b_s.is_contiguous()
         K = a.size(-1)
-        M = a.numel() // K
+        M = math.prod(a.shape[:-1])
         N = b.size(0)
+        c = a.new_empty((*a.shape[:-1], N), dtype=torch.bfloat16)
+        if M == 0 or N == 0:
+            return c
+        if K == 0:
+            return c.zero_()
         M_BUCKET = math.ceil(math.log2(M))
-        c = a.new_empty(*a.size()[:-1], N, dtype=torch.bfloat16)
         grid = lambda META: (
             triton.cdiv(M, META["BLOCK_SIZE_M"]),
             triton.cdiv(N, META["BLOCK_SIZE_N"]),
