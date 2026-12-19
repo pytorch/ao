@@ -433,14 +433,15 @@ def to_dtype(
     target_dtype,
 ):
     orig_shape = data_lp.shape
-    is_transposed = not data_lp.is_contiguous()
+    is_transposed = data_lp.ndim >= 2 and data_lp.stride(-2) < data_lp.stride(-1)
     # if the underlying data is transposed, convert to row major before
     # unpacking and unscaling
     if is_transposed:
-        data_lp = data_lp.t()
-        scale_e8m0 = scale_e8m0.t()
-        assert data_lp.is_contiguous()
-        orig_shape = (orig_shape[1], orig_shape[0])
+        data_lp = data_lp.transpose(-2, -1)
+        scale_e8m0 = scale_e8m0.transpose(-2, -1)
+        orig_shape = (*orig_shape[:-2], orig_shape[-1], orig_shape[-2])
+    data_lp = data_lp.contiguous()
+    scale_e8m0 = scale_e8m0.contiguous()
 
     if elem_dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
         data_hp = data_lp.to(target_dtype)
@@ -471,7 +472,7 @@ def to_dtype(
 
     # if we converted to row-major before unscaling convert back
     if is_transposed:
-        data_hp = data_hp.t()
+        data_hp = data_hp.transpose(-2, -1)
 
     return data_hp
 
@@ -533,9 +534,12 @@ class MXTensor(TorchAOBaseTensor):
             # (M, 1) regardless or the order of dims, so this logic is currently
             # broken for tensors of size (M, 1) or (1, M). Leaving broken until
             # a time when fixing this becomes important.
+            is_transposed = (
+                qdata.ndim >= 2 and qdata.stride(-2) < qdata.stride(-1)
+            )
             new_size = tensor_size_fp4x2_to_hp(
                 new_size,
-                qdata.is_contiguous(),
+                not is_transposed,
             )
         self = torch.Tensor._make_wrapper_subclass(
             cls,
