@@ -1044,17 +1044,17 @@ def _(func, types, args, kwargs):
     new_block_sizes = []
     if tensor.scale.shape[dim] == 1 and tensor.block_size[dim] == tensor.shape[dim]:
         # repeat the scale, split block_size
-        for _ in range(num_chunks):
+        for idx in range(num_chunks):
             new_scales.append(tensor.scale)
-            new_block_size = tensor.block_size
-            new_block_size[dim] = new_block_size[dim] // split_size_or_sections
+            new_block_size = list(tensor.block_size)
+            new_block_size[dim] = new_qdatas[idx].shape[dim]
             new_block_sizes.append(new_block_size)
 
     elif tensor.scale.shape[dim] == tensor.shape[dim] and tensor.block_size[dim] == 1:
         # repeat the block size, split scale
         new_scales = func(tensor.scale, split_size_or_sections, dim)
         for _ in range(num_chunks):
-            new_block_sizes.append(tensor.block_size)
+            new_block_sizes.append(list(tensor.block_size))
 
     else:
         raise AssertionError(
