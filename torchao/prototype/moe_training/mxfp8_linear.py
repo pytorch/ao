@@ -11,6 +11,7 @@ MX format matrix multiplication utilities for training.
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from torchao.prototype.mx_formats.config import (
@@ -219,6 +220,15 @@ class mx_mm(torch.autograd.Function):
             grad_weight = torch.mm(grad_output_hp_r.t(), input_hp_r)
         else:
             # input_t @ grad_output = grad_weight
+            #
+            # This GEMM contracts over the token dimension, which the dim1
+            # casts split into blocks of block_size. Pad it with zero rows so
+            # any token count works: zeros leave each block's scale unchanged
+            # and add nothing to the product.
+            num_padding_rows = -grad_output_hp_r.shape[0] % block_size
+            if num_padding_rows:
+                grad_output_hp_r = F.pad(grad_output_hp_r, (0, 0, 0, num_padding_rows))
+                input_hp_r = F.pad(input_hp_r, (0, 0, 0, num_padding_rows))
             if mxfp8_dim1_cast_kernel_choice != MXFP8Dim1CastKernelChoice.TORCH:
                 grad_output_mx_dim1 = _to_mxfp8_dim1_kernel_wrapper(
                     grad_output_hp_r,

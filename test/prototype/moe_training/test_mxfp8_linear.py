@@ -241,6 +241,43 @@ def test_mxfp8_linear_frozen_weight_compile(kernel_preference):
     torch.testing.assert_close(x_compiled.grad, x_eager.grad, atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize("num_tokens", [1, 37, 65])
+@pytest.mark.parametrize(
+    "kernel_preference", [KernelPreference.EMULATED, KernelPreference.AUTO]
+)
+def test_mxfp8_linear_wgrad_unaligned_token_count(num_tokens, kernel_preference):
+    """Regression: the MXFP8 weight-gradient GEMM must accept a token count
+    that is not a multiple of the block size.
+
+    The wgrad GEMM contracts over the token dimension, which the dim1 casts
+    split into blocks of 32, so an unaligned count used to fail in backward.
+    The result must match padding the tokens with zero rows by hand.
+    """
+    if kernel_preference == KernelPreference.AUTO and not is_sm_at_least_100():
+        pytest.skip("Real MXFP8 kernels require SM100+")
+
+    K, N = 64, 128
+    _, mxfp8 = _build_linear_pair(
+        K,
+        N,
+        bias=False,
+        kernel_preference=kernel_preference,
+        wgrad_with_hp=False,
+    )
+    x = torch.randn(num_tokens, K, dtype=torch.bfloat16, device="cuda")
+    grad_output = torch.randn(num_tokens, N, dtype=torch.bfloat16, device="cuda")
+
+    mxfp8(x).backward(grad_output)
+    grad_weight = mxfp8.weight.grad
+    mxfp8.weight.grad = None
+
+    num_padding_rows = -num_tokens % 32
+    mxfp8(F.pad(x, (0, 0, 0, num_padding_rows))).backward(
+        F.pad(grad_output, (0, 0, 0, num_padding_rows))
+    )
+    torch.testing.assert_close(grad_weight, mxfp8.weight.grad, atol=0, rtol=0)
+
+
 def test_mxfp8_linear_3d_input():
     """MXFP8Linear should accept inputs with leading batch/sequence dims."""
     K, N = 1024, 2048
