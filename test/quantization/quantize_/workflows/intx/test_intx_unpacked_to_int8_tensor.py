@@ -5,8 +5,10 @@
 # LICENSE file in the root directory of this source tree.
 
 import tempfile
+from unittest.mock import patch
 
 import torch
+import torch.nn.functional as F
 from parameterized import param, parameterized
 from torch.testing import FileCheck
 from torch.testing._internal.common_utils import (
@@ -23,6 +25,9 @@ from torchao.quantization import (
 from torchao.quantization.granularity import PerAxis, PerGroup
 from torchao.quantization.qat import IntxFakeQuantizeConfig, QATConfig
 from torchao.quantization.quantize_.workflows import IntxPackingFormat
+from torchao.quantization.quantize_.workflows.intx.intx_unpacked_to_int8_tensor import (
+    IntxUnpackedToInt8Tensor,
+)
 from torchao.quantization.utils import compute_error
 from torchao.utils import unwrap_tensor_subclass
 
@@ -45,6 +50,109 @@ class TestIntxUnpackedToInt8Tensor(TestCase):
         quantized = embedding(input)
         error = compute_error(original, quantized)
         self.assertTrue(error > 20)
+
+    def _intx_embedding_weight(self, rows, dim, block_rows, dtype, zp_dtype, device):
+        group = dim if block_rows == rows else 32
+        assert dim % group == 0
+        assert rows % block_rows == 0
+        q = torch.randint(-8, 8, (rows, dim), dtype=torch.int8, device=device)
+        n_groups = dim // group
+        scale = (
+            torch.randn(
+                (rows // block_rows, n_groups), dtype=dtype, device=device
+            ).abs()
+            + 0.05
+        )
+        if zp_dtype == torch.int8:
+            zero_point = torch.randint(
+                -2, 3, scale.shape, dtype=torch.int8, device=device
+            )
+        else:
+            zero_point = torch.randn(scale.shape, dtype=dtype, device=device)
+        return IntxUnpackedToInt8Tensor(
+            qdata=q,
+            scale=scale,
+            zero_point=zero_point,
+            target_dtype=torch.int4,
+            block_size=(block_rows, group),
+            dtype=dtype,
+            activation_quantization=None,
+        )
+
+    def test_embedding_gathers_before_dequantize(self):
+        # Fail on main: F.embedding dequantizes the whole table, so the
+        # traced dequantize shape is (rows, dim) instead of (numel(ids), dim).
+        cases = [
+            (4096, 64, 1, torch.bfloat16, torch.int8, torch.tensor([4, 77, 4])),
+            (
+                128,
+                64,
+                1,
+                torch.float32,
+                torch.float32,
+                torch.tensor([[1, 0, 127], [5, 5, 2]]),
+            ),
+            (64, 64, 4, torch.float16, torch.int8, torch.tensor([0, 7, 63, 7])),
+        ]
+        for rows, dim, block_rows, dtype, zp_dtype, indices in cases:
+            weight = self._intx_embedding_weight(
+                rows, dim, block_rows, dtype, zp_dtype, "cpu"
+            )
+            seen = []
+            real_dequantize = IntxUnpackedToInt8Tensor.dequantize
+
+            def trace(tensor, *args, **kwargs):
+                seen.append(tuple(tensor.shape))
+                return real_dequantize(tensor, *args, **kwargs)
+
+            with patch.object(IntxUnpackedToInt8Tensor, "dequantize", trace):
+                out = F.embedding(indices, weight, padding_idx=-rows)
+            self.assertEqual(seen, [(indices.numel(), dim)])
+            self.assertEqual(out.shape, indices.shape + (dim,))
+            self.assertEqual(out.dtype, dtype)
+            ref = F.embedding(indices, real_dequantize(weight))
+            self.assertEqual(out, ref)
+
+        weight = self._intx_embedding_weight(
+            32, 64, 1, torch.bfloat16, torch.int8, "cpu"
+        )
+        ids = torch.tensor([1, 2, 1])
+        # Large scales so max_norm actually renorms a row.
+        weight.scale.mul_(50)
+        ref = F.embedding(ids, weight.dequantize(), max_norm=1.0)
+        out = F.embedding(ids, weight, max_norm=1.0)
+        self.assertEqual(out, ref)
+
+        with self.assertRaises(IndexError):
+            F.embedding(torch.tensor([0, 32]), weight)
+        with self.assertRaises(IndexError):
+            F.embedding(torch.tensor([-1]), weight)
+        with self.assertRaises(AssertionError):
+            F.embedding(ids, weight, padding_idx=32)
+        empty = F.embedding(torch.tensor([], dtype=torch.long), weight)
+        self.assertEqual(empty.shape, (0, 64))
+
+    def test_embedding_cuda_peak_does_not_scale_with_table(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA not available")
+        ids = torch.tensor([4, 77, 4], device="cuda")
+        extras = []
+        for rows in (4096, 65536):
+            weight = self._intx_embedding_weight(
+                rows, 64, 1, torch.bfloat16, torch.int8, "cuda"
+            )
+            ref = F.embedding(ids.cpu(), weight.dequantize().cpu())
+            baseline = torch.cuda.memory_allocated()
+            torch.cuda.reset_peak_memory_stats()
+            out = F.embedding(ids, weight)
+            torch.cuda.synchronize()
+            extras.append(torch.cuda.max_memory_allocated() - baseline)
+            self.assertEqual(out.cpu(), ref)
+            # Full-table dequant needs about 2 * rows * dim bytes. Selected
+            # rows stay under one byte per table element.
+            self.assertLess(extras[-1], weight.numel())
+        # 16x vocabulary must not cost 16x peak for the same three ids.
+        self.assertLess(extras[1], extras[0] * 4)
 
     def test_linear(self):
         dtype = torch.bfloat16

@@ -368,6 +368,58 @@ def _(func, types, args, kwargs):
     return func(input_tensor, weight_tensor, bias, stride, padding, dilation, groups)
 
 
+def _check_embedding_padding_idx(padding_idx, num_embeddings):
+    # Same checks as torch.nn.functional.embedding. padding_idx does not
+    # change forward values; it only has to be in range.
+    if padding_idx is None:
+        return
+    if padding_idx > 0:
+        if padding_idx >= num_embeddings:
+            raise AssertionError("Padding_idx must be within num_embeddings")
+    elif padding_idx < 0:
+        if padding_idx < -num_embeddings:
+            raise AssertionError("Padding_idx must be within num_embeddings")
+
+
+def _dequantize_embedding_rows(weight_tensor, indices):
+    """Dequantize the rows named by ``indices`` without materializing the table.
+
+    Rows that share a scale (``block_size[0] > 1``) use that scale row, then
+    a row block of 1. That is the same value as dequantizing the whole table
+    and gathering.
+    """
+    num_embeddings = weight_tensor.shape[0]
+    flat = indices.reshape(-1)
+    # CUDA index_select device-asserts on an out-of-range id and sticks the
+    # context. Reject those ids on the host first. CPU index_select already
+    # raises IndexError, including for negative ids.
+    if (
+        flat.numel() > 0
+        and flat.is_cuda
+        and not bool(torch.all((flat >= 0) & (flat < num_embeddings)))
+    ):
+        raise IndexError("index out of range in self")
+
+    block_size = weight_tensor.block_size
+    if block_size[0] == 1:
+        scale_index = flat
+        out_block_size = block_size
+    else:
+        scale_index = torch.div(flat, block_size[0], rounding_mode="floor")
+        out_block_size = (1,) + tuple(block_size[1:])
+
+    rows = IntxUnpackedToInt8Tensor(
+        qdata=weight_tensor.qdata.index_select(0, flat),
+        scale=weight_tensor.scale.index_select(0, scale_index),
+        zero_point=weight_tensor.zero_point.index_select(0, scale_index),
+        target_dtype=weight_tensor.target_dtype,
+        block_size=out_block_size,
+        dtype=weight_tensor.dtype,
+        activation_quantization=weight_tensor.activation_quantization,
+    )
+    return rows.dequantize().view(indices.shape + weight_tensor.shape[1:])
+
+
 @implements(aten.embedding.default)
 @implements_torch_function(torch.nn.functional.embedding)
 def _(func, types, args, kwargs):
@@ -376,8 +428,14 @@ def _(func, types, args, kwargs):
         args[0],
         args[1],
     )
-    weight_tensor = weight_tensor.dequantize()
-    return torch.nn.functional.embedding(indices, weight_tensor, **kwargs)
+    # max_norm renorms rows in place on the dense weight. Dequantize the
+    # table in that case so the renorm matches F.embedding.
+    if kwargs.get("max_norm") is not None or weight_tensor.dim() != 2:
+        weight_tensor = weight_tensor.dequantize()
+        return torch.nn.functional.embedding(indices, weight_tensor, **kwargs)
+
+    _check_embedding_padding_idx(kwargs.get("padding_idx"), weight_tensor.shape[0])
+    return _dequantize_embedding_rows(weight_tensor, indices)
 
 
 @implements(aten.slice.Tensor)
