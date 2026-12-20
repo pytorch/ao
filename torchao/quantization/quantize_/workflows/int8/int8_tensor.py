@@ -335,8 +335,10 @@ def _(func, types, args, kwargs):
 
     else:
         # FP × INT8 (weight-only)
-        if weight_tensor.block_size[-1] < weight_tensor.qdata.shape[-1]:
-            # Per-group quantization: dequantize weight, then do FP matmul
+        if weight_tensor.block_size[-1] < weight_tensor.qdata.shape[
+            -1
+        ] or weight_tensor.block_size[0] not in (1, weight_tensor.qdata.shape[0]):
+            # Per-group or multi-row block quantization: dequantize weight, then do FP matmul
             w_dequant = weight_tensor.dequantize().to(output_dtype)
             y = torch.mm(
                 activation_tensor.reshape(-1, activation_tensor.shape[-1]),
@@ -345,10 +347,14 @@ def _(func, types, args, kwargs):
             y = y.reshape(*activation_tensor.shape[:-1], weight_tensor.qdata.shape[0])
         else:
             # Per-row or per-tensor: optimized int8 path
-            w_vals_int8_t = weight_tensor.qdata.t()
+            w_vals_t = weight_tensor.qdata.t().to(output_dtype)
+            if weight_tensor.zero_point is not None:
+                w_vals_t = (
+                    w_vals_t - weight_tensor.zero_point.to(output_dtype).flatten()
+                )
             m = torch.mm(
                 activation_tensor.reshape(-1, activation_tensor.shape[-1]),
-                w_vals_int8_t.to(output_dtype),
+                w_vals_t,
             )
             y = m * weight_tensor.scale.to(m.dtype).flatten()
             y = y.reshape(*activation_tensor.shape[:-1], weight_tensor.qdata.shape[0])
