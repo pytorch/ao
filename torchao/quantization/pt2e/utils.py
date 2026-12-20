@@ -807,18 +807,12 @@ def fold_bn_weights_into_conv_node(
         raise ValueError("BN node target is unexpected ", bn_node.target)
     bn_eps = bn_args[eps_arg_index]
 
-    fused_weight, fused_bias = fuse_conv_bn_weights(
-        conv_w, conv_b, bn_rm, bn_rv, bn_eps, bn_w, bn_b, transpose=transpose
-    )
-
     if fake_fuse:
-        fused_weight = torch.nn.Parameter(conv_w, conv_w.requires_grad)
+        fused_weight = conv_w
         if conv_b is not None:
-            fused_bias = torch.nn.Parameter(conv_b, conv_b.requires_grad)
+            fused_bias = conv_b
         else:
-            fused_bias = torch.nn.Parameter(
-                torch.zeros_like(bn_rm), requires_grad=conv_w.requires_grad
-            )
+            fused_bias = getattr_from_fqn(m, str(conv_weight_node.target) + "_bias")
     else:
         fused_weight, fused_bias = fuse_conv_bn_weights(
             conv_w, conv_b, bn_rm, bn_rv, bn_eps, bn_w, bn_b, transpose=transpose
@@ -909,13 +903,11 @@ def fold_bn_weights_into_linear_node(
         linear_args.append(None)
 
     if fake_fuse:
-        fused_weight = torch.nn.Parameter(linear_w, linear_w.requires_grad)
+        fused_weight = linear_w
         if linear_b is not None:
-            fused_bias = torch.nn.Parameter(linear_b, linear_b.requires_grad)
+            fused_bias = linear_b
         else:
-            fused_bias = torch.nn.Parameter(
-                torch.zeros_like(bn_rm), requires_grad=linear_w.requires_grad
-            )
+            fused_bias = getattr_from_fqn(m, str(linear_weight_node.target) + "_bias")
     else:
         fused_weight, fused_bias = fuse_linear_bn_weights(
             linear_w, linear_b, bn_rm, bn_rv, bn_eps, bn_w, bn_b
@@ -933,6 +925,10 @@ def fold_bn_weights_into_linear_node(
         _assign_attr(fused_bias, m, bias_attr_name, _AttrKind.PARAMETER)
         with m.graph.inserting_before(linear_node):
             get_bias_node = m.graph.get_attr(bias_attr_name)
+        if "val" in linear_node.meta:
+            get_bias_node.meta["val"] = linear_node.meta["val"].fake_mode.from_tensor(
+                fused_bias, static_shapes=True
+            )
         # NOTE: here we assume the bias of linear is not quantized!
         linear_args[2] = get_bias_node
     linear_node.args = tuple(linear_args)
