@@ -1048,6 +1048,36 @@ class TestQuantPrimitives(unittest.TestCase):
             self.assertTrue((dequantized[1] == 0).all())
             self.assertTrue((dequantized[3] == 0).all())
 
+    def test_float8_small_normal_fp16_block_scale(self):
+        """Small normal FP16 values must not underflow to zero in scale computation.
+
+        max_abs / quant_max used to be evaluated in float16 before upcasting, so
+        for float8_e5m2 (quant_max=57344) a block with max_abs=1e-3 underflowed
+        to 0.0 in FP16 and the clamp replaced it with smallest_normal, collapsing
+        every value in the block to ~0 on dequantize. Upcast before divide/clamp.
+        """
+        # float16-representable small normal value
+        tensor = torch.tensor([[1e-3, -1e-3, 5e-4, 0.0]], dtype=torch.float16)
+        block_size = (1, 4)
+        scale = _choose_scale_float8(
+            tensor,
+            float8_dtype=torch.float8_e5m2,
+            block_size=block_size,
+        )
+        # Expected scale: max_abs computed in float32, divided by 57344
+        expected = tensor.abs().amax(dim=-1, keepdim=True).to(torch.float32) / torch.finfo(
+            torch.float8_e5m2
+        ).max
+        torch.testing.assert_close(scale, expected, rtol=1e-3, atol=0)
+        # Regression guard: scale must be far above smallest_normal
+        self.assertTrue(
+            (scale > torch.finfo(torch.float32).smallest_normal * 1e10).all()
+        )
+        # Round-trip: small value survives quantize/dequantize
+        qdata = _quantize_affine_float8(tensor, scale, torch.float8_e5m2)
+        dequantized = _dequantize_affine_float8(qdata, scale)
+        self.assertLess(torch.abs(dequantized[0, 0].float() - 1e-3).item(), 1e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2231,13 +2231,16 @@ def _choose_scale_float8(
         block_size, tensor.shape
     )
     tensor_reshaped = tensor.view(shape_for_reduction)
-    max_abs = tensor_reshaped.abs().amax(dim=reduction_dims, keepdim=True)
+    max_abs = tensor_reshaped.abs().amax(dim=reduction_dims, keepdim=True).to(torch.float32)
     if hp_value_lb is not None or hp_value_ub is not None:
         max_abs = torch.clamp(max_abs, min=hp_value_lb, max=hp_value_ub)
     scale = max_abs / quant_max
     # Keep all-zero blocks from producing a zero scale (0 / 0 = NaN on quantize)
+    # Upcast before the division/clamp: in float16, max_abs / quant_max can
+    # underflow to 0 for small normal values (e.g. 1e-3 / 57344 ~ 1.7e-8 < 2^-24),
+    # which the clamp then replaces with smallest_normal, destroying the data.
     scale = torch.clamp(
-        scale.to(torch.float32), min=torch.finfo(torch.float32).smallest_normal
+        scale, min=torch.finfo(torch.float32).smallest_normal
     )
     # Reshape scale back to match the expected output shape
     # The scale tensor should have the same shape as the input divided by block_size
