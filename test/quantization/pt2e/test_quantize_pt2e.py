@@ -87,6 +87,39 @@ from torch.testing._internal.common_utils import (
 DEVICE_LIST += ["hpu"] if TEST_HPU else []
 
 
+class TestSharedBNFusion(unittest.TestCase):
+    def test_shared_bias_free_bn_fusion(self):
+        class SharedBN(torch.nn.Module):
+            def __init__(self, layer, bn):
+                super().__init__()
+                self.layer = layer
+                self.bn = bn
+
+            def forward(self, x, y):
+                return self.bn(self.layer(x)), self.bn(self.layer(y))
+
+        cases = [
+            (
+                torch.nn.Conv2d(3, 3, 3, bias=False),
+                torch.nn.BatchNorm2d(3),
+                (2, 3, 8, 8),
+            ),
+            (torch.nn.Linear(4, 3, bias=False), torch.nn.BatchNorm1d(3), (2, 4)),
+        ]
+        for layer, bn, shape in cases:
+            with self.subTest(layer=type(layer).__name__):
+                model = SharedBN(layer, bn).eval()
+                with torch.no_grad():
+                    bn.running_mean.copy_(torch.tensor([1.0, -2.0, 3.0]))
+                    bn.bias.copy_(torch.tensor([0.5, -0.5, 1.0]))
+                inputs = (torch.randn(shape), torch.randn(shape))
+                expected = model(*inputs)
+                exported = torch.export.export(model, inputs, strict=True).module()
+                prepared = prepare_pt2e(exported, XNNPACKQuantizer())
+                torch.testing.assert_close(prepared(*inputs), expected)
+                self.assertTrue(all(n.meta for n in prepared.graph.nodes))
+
+
 @skipIfNoQNNPACK
 class TestQuantizePT2E(PT2EQuantizationTestCase):
     def test_simple_quantizer(self):
