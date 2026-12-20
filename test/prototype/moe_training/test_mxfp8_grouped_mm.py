@@ -649,3 +649,69 @@ def test_mxfp8_grouped_gemm_bias_none_unchanged():
     )
 
     torch.testing.assert_close(out_default, out_none, rtol=0, atol=0)
+
+
+@skip_if_rocm("ROCm not supported")
+@pytest.mark.parametrize(
+    "rows,ends",
+    [
+        (512, [128, 256, 384, 512]),  # dense: every expert non-empty, no trailing
+        (384, [0, 128, 128, 256]),  # experts 0 and 2 empty, rows 256..384 unused
+    ],
+    ids=["dense", "empty_experts+trailing_capacity"],
+)
+@pytest.mark.parametrize(
+    "wgrad_with_hp", (True, False), ids=("wgrad_with_hp=True", "wgrad_with_hp=False")
+)
+def test_mxfp8_grouped_gemm_empty_experts_and_trailing_capacity(
+    rows, ends, wgrad_with_hp
+):
+    """Regression test for #5232.
+
+    The grouped-GEMM kernel leaves rows beyond the last group offset and the
+    weight-gradient slices of empty experts uninitialized. Verify that:
+      * rows beyond the last offset are zero in the output and input gradient;
+      * empty experts (repeated offsets) receive exactly zero weight gradients;
+      * covered regions still carry signal (the fix must not zero valid data).
+    """
+    K = N = 128
+    num_experts = len(ends)
+    x = torch.randn(rows, K, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    w = torch.randn(
+        num_experts, N, K, dtype=torch.bfloat16, device="cuda", requires_grad=True
+    )
+    w_t = w.transpose(-2, -1)
+    offs = torch.tensor(ends, device="cuda", dtype=torch.int32)
+
+    out = _to_mxfp8_then_scaled_grouped_mm(
+        x,
+        w_t,
+        offs=offs,
+        kernel_preference=KernelPreference.EMULATED,
+        wgrad_with_hp=wgrad_with_hp,
+    )
+    grad = torch.randn_like(out)
+    grad[ends[-1] :].zero_()
+    out.backward(grad)
+
+    # Rows beyond the last group offset are uncovered and must be exactly zero.
+    assert out[ends[-1] :].count_nonzero() == 0, (
+        f"output tail must be zero, got {out[ends[-1]:].count_nonzero().item()} nonzero"
+    )
+    assert x.grad[ends[-1] :].count_nonzero() == 0, (
+        f"input grad tail must be zero, got {x.grad[ends[-1]:].count_nonzero().item()} nonzero"
+    )
+
+    # Empty experts (repeated offsets) must receive exactly zero weight gradients.
+    starts = [0] + ends[:-1]
+    for e in range(num_experts):
+        if ends[e] == starts[e]:
+            assert w.grad[e].count_nonzero() == 0, (
+                f"empty expert {e} weight grad must be zero, "
+                f"got {w.grad[e].count_nonzero().item()} nonzero"
+            )
+
+    # Sanity: the covered regions must still carry signal (the fix must not zero
+    # out valid data).
+    assert out[: ends[-1]].count_nonzero() > 0, "covered output must be non-zero"
+    assert x.grad[: ends[-1]].count_nonzero() > 0, "covered input grad must be non-zero"

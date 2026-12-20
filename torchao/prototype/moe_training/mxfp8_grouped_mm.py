@@ -236,6 +236,11 @@ class _MXFP8GroupedMM(torch.autograd.Function):
         ctx.pad_token_groups_for_grouped_mm = pad_token_groups_for_grouped_mm
         ctx.num_tokens = num_tokens
 
+        # Rows beyond the last group offset are not covered by any group and are
+        # left uninitialized by the grouped-GEMM kernel; zero them so unused
+        # (padding) rows contribute nothing.
+        _zero_uncovered_tail(output, group_end_offsets)
+
         assert output.shape[0] == num_tokens
 
         return output
@@ -317,6 +322,12 @@ class _MXFP8GroupedMM(torch.autograd.Function):
                 kernel_preference=kernel_preference,
             )
 
+        # Mirror the forward: zero the uncovered tail of the input gradient and
+        # the weight-gradient slices of experts that received no rows, which the
+        # grouped-GEMM kernel otherwise leaves uninitialized.
+        _zero_uncovered_tail(grad_input, original_group_end_offsets)
+        _zero_empty_groups(grad_weight_t, original_group_end_offsets)
+
         return (
             grad_input,
             grad_weight_t,
@@ -327,6 +338,38 @@ class _MXFP8GroupedMM(torch.autograd.Function):
             None,  # scale_calculation_mode
             None,  # pad_token_groups_for_grouped_mm
         )
+
+
+def _zero_uncovered_tail(output: torch.Tensor, group_end_offsets: torch.Tensor) -> None:
+    """Zero the rows of a 2-D ``(M, D)`` grouped-GEMM result that fall beyond the
+    last group offset.
+
+    When ``group_end_offsets[-1] < M`` the rows ``[group_end_offsets[-1], M)``
+    are not covered by any group and the grouped-GEMM kernel leaves them
+    uninitialized. Zeroing them keeps unused/padding rows from contributing
+    spurious values (and gradients) to the loss.
+    """
+    if output.dim() != 2:
+        return
+    end = group_end_offsets[-1]
+    # ``end`` is a 0-dim tensor on the output's device; the slice-assign runs
+    # on-device and is a no-op when the tail is empty.
+    output[end:] = 0
+
+
+def _zero_empty_groups(grad_weight: torch.Tensor, group_end_offsets: torch.Tensor) -> None:
+    """Zero the expert slices of a 3-D ``(E, D0, D1)`` weight gradient whose group
+    has no rows.
+
+    An empty group (``group_end_offsets[i] == group_end_offsets[i - 1]``)
+    receives no contribution, so its gradient must be exactly zero. The
+    grouped-GEMM kernel may leave the slice uninitialized.
+    """
+    if grad_weight.dim() != 3:
+        return
+    starts = torch.cat((group_end_offsets.new_zeros(1), group_end_offsets[:-1]))
+    empty = group_end_offsets == starts
+    grad_weight[empty] = 0
 
 
 def _compute_fwd(
