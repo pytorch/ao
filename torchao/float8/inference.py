@@ -83,6 +83,31 @@ def preprocess_scale(input_scale: torch.Tensor, input_shape: Tuple[int, ...]):
     return input_scale
 
 
+_SCALED_MM_ALIGNMENT_BYTES = 16
+
+
+def _copy_if_misaligned(tensor: Optional[Tensor]) -> Optional[Tensor]:
+    """Return an aligned copy of ``tensor`` when its storage offset misaligns it.
+
+    cuBLAS/CUTLASS ``_scaled_mm`` kernels issue vectorized loads, which require
+    16-byte aligned base pointers for the scales and bias. A zero-copy view
+    such as a row slice of a quantized weight keeps a contiguous scale but
+    starts at an arbitrary storage offset, so its pointer can be misaligned.
+    On SM89 the kernel raises a misaligned address error; on other GPUs it can
+    silently return wrong results.
+
+    The allocator aligns storage bases to at least 16 bytes, so checking the
+    storage offset is sufficient and also works under ``torch.compile``. Only
+    the misaligned views are copied: aligned tensors stay zero-copy.
+    """
+    if tensor is None or tensor.numel() == 0:
+        return tensor
+    offset_bytes = tensor.storage_offset() * tensor.element_size()
+    if offset_bytes % _SCALED_MM_ALIGNMENT_BYTES == 0:
+        return tensor
+    return torch.ops.aten.clone.default(tensor)
+
+
 def addmm_float8_unwrapped_inference(
     a_data: Tensor,
     a_scale: Tensor,
@@ -98,6 +123,10 @@ def addmm_float8_unwrapped_inference(
     as inputs. This is used to standardize the logic between subclassed and non subclassed
     versions of the linear module.
     """
+    a_scale = _copy_if_misaligned(a_scale)
+    b_scale = _copy_if_misaligned(b_scale)
+    output_scale = _copy_if_misaligned(output_scale)
+    bias = _copy_if_misaligned(bias)
 
     if output_dtype == torch.float32 and bias is not None:
         # Bias is not supported by _scaled_mm when output is fp32

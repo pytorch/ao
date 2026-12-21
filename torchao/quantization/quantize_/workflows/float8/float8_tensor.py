@@ -15,6 +15,7 @@ from torch.utils._python_dispatch import return_and_correct_aliasing
 from torchao.float8.inference import (
     Float8MMConfig,
     FP8Granularity,
+    _copy_if_misaligned,
     _is_1_128_scaled,
     _is_128_128_scaled,
     _is_rowwise_scaled,
@@ -765,6 +766,10 @@ def _(func, types, args, kwargs):
         sliced_scale = _slice_scale_for_dimension(
             self.scale, self.qdata.shape, dim, start, end, step
         )
+        # A sliced scale view can start at an unaligned storage offset;
+        # materialize it now so downstream scaled_mm kernels see an aligned
+        # pointer even inside a compiled graph.
+        sliced_scale = _copy_if_misaligned(sliced_scale)
 
     # adjust block_size since the shape has changed, block_size[i] should not be greater than shape[i]
     block_size = self.block_size.copy()
