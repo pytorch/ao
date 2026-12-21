@@ -34,6 +34,17 @@ def _is_fp8_sdpa_available():
         return False
 
 
+def _is_fp8_e4m3_available():
+    """Check if FP8 e4m3 is supported on the current CUDA device."""
+    if not torch.cuda.is_available():
+        return False
+    try:
+        torch.tensor([1.0], dtype=torch.float8_e4m3fn, device="cuda")
+        return True
+    except Exception:
+        return False
+
+
 @common_utils.instantiate_parametrized_tests
 class TestFP8SDPAInference(TestCase):
     """Test cases for FP8 SDPA inference."""
@@ -237,6 +248,49 @@ class TestFP8SDPAInference(TestCase):
 
         self.assertEqual(out.shape, (B, H, S, D))
         self.assertFalse(torch.isnan(out).any())
+
+
+
+    @unittest.skipIf(
+        not (torch.cuda.is_available() and _is_fp8_e4m3_available()),
+        "requires CUDA with FP8 e4m3 support",
+    )
+    def test_no_int32_offset_overflow_large_batch(self):
+        """Regression test for #5251: int32 offset overflow in the FP8 SDPA
+        quantization Triton kernels for large contiguous tensors.
+
+        For the contiguous (B, H, S, D) layout with (H, S, D) = (32, 32768, 128),
+        stride_b = H * S * D = 2**27. At B = 17 the last batch (pid_b = 16)
+        computes pid_b * stride_b = 2**31, which overflows signed int32 and
+        caused an illegal memory access (or silent corruption) before the
+        program IDs were widened to int64.
+        """
+        from torchao.prototype.fp8_sdpa_inference import (
+            fp8_sdpa_quantization as qmod,
+        )
+
+        B, H, S, D = 17, 32, 32768, 128
+        x = torch.ones((B, H, S, D), dtype=torch.bfloat16, device="cuda")
+        q_fp8, q_descale = qmod.q_quantize_func(x)
+        torch.cuda.synchronize()
+
+        # For x = ones, amax = 1.0 per (b, h), so descale = 1/448 and every
+        # quantized element is 448 (the FP8 e4m3 max). Dequantizing gives 1.0
+        # everywhere; any int32 overflow would corrupt the last batch.
+        self.assertTrue(torch.isfinite(q_fp8.to(torch.float32)).all())
+        expected_descale = 1.0 / 448.0
+        self.assertTrue(
+            torch.allclose(
+                q_descale,
+                torch.full_like(q_descale, expected_descale),
+                atol=1e-6,
+            )
+        )
+        # The last batch (overflow site) must match the first batch.
+        first = q_fp8[0].to(torch.float32)
+        last = q_fp8[B - 1].to(torch.float32)
+        self.assertEqual(first.min().item(), last.min().item())
+        self.assertEqual(first.max().item(), last.max().item())
 
 
 if __name__ == "__main__":
