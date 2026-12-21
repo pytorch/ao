@@ -748,7 +748,7 @@ class TorchAOBaseTensor(torch.Tensor):
 
     * :attr:`optional_tensor_data_names` (List[str]): it's not required to get the
         additional util functions been implemented, but this will be need if there are
-        some optional ``Tensor`` data attributes, when defined, this will be a list of names of ``Tensor``s that
+        some optional ``Tensor`` data attributes, when defined, this will be a list of names of ``Tensor``\ s that
         can be optional
 
     * :attr:`optional_tensor_attribute_names` (List[str]): it's not required to get the

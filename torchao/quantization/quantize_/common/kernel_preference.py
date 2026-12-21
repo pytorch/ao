@@ -18,7 +18,7 @@ class KernelPreference(str, Enum):
     """Enum for specifying the groups of kernels that's used for quantization, matrix multiplication
     or other compute ops for quantized tensor
 
-    Examples of how options affects the selected kernels can be found in tensor subclass implementations under torchao/quantization/quantize_/workflows
+    Examples of how options affects the selected kernels can be found in tensor subclass implementations under ``torchao/quantization/quantize_/workflows``
     """
 
     AUTO = "auto"
@@ -36,6 +36,7 @@ class KernelPreference(str, Enum):
     EMULATED = "emulated"
     """Emulates gemm_lowp(A, B) with gemm_fp32(A.dequantize(), B.dequantize()).
     Intended use cases are:
+
     1. Running CI for product logic on hardware which does not support the
        actual lowp gemm.
     2. Debugging kernel numerics issues.
