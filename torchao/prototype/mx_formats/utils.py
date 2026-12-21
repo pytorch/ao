@@ -8,6 +8,9 @@ import sys
 from typing import Tuple
 
 import torch
+import torch.nn.functional as F
+from torch._subclasses.fake_tensor import is_fake
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from torchao.prototype.mx_formats.config import (
     MXFP8Dim1CastKernelChoice,
@@ -29,8 +32,16 @@ def ceil_div(a, b):
 
 
 def to_blocked(input_matrix, use_triton_kernel: bool = False) -> Tensor:
-    """
-    Rearrange a large matrix by breaking it into blocks and applying the rearrangement pattern.
+    """Rearrange a 2D scale matrix into cuBLASLt's 128x4 blocked layout, flattened.
+
+    Zero-pads to ``(ceil(H / 128) * 128, ceil(W / 4) * 4)``. Each 128x4 tile becomes
+    512 contiguous values:
+
+        scale[r, c] -> out[tile * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + c % 4]
+        tile = (r // 128) * ceil(W / 4) + c // 4
+
+    Example:
+        H=256, W=8 -> 2x2 tiles, 2048 values; scale[33, 5] -> out[1 * 512 + 21].
 
     See:
         https://docs.nvidia.com/cuda/cublas/index.html#d-block-scaling-factors-layout
@@ -41,7 +52,8 @@ def to_blocked(input_matrix, use_triton_kernel: bool = False) -> Tensor:
             torch.compile
 
     Returns:
-        Rearranged tensor of shape (32*ceil_div(H,128), 16*ceil_div(W,4))
+        Flat tensor of ``ceil(H / 128) * ceil(W / 4) * 512`` values in the input's
+        dtype.
     """
     if use_triton_kernel:
         return triton_mx_block_rearrange(input_matrix).flatten()
@@ -49,25 +61,46 @@ def to_blocked(input_matrix, use_triton_kernel: bool = False) -> Tensor:
     rows, cols = input_matrix.shape
     n_row_blocks = ceil_div(rows, 128)
     n_col_blocks = ceil_div(cols, 4)
-
-    # Calculate the padded shape
     padded_rows = n_row_blocks * 128
     padded_cols = n_col_blocks * 4
 
-    padded = input_matrix
-    # TODO This is to work around VLLM's usage of compile w/ dynamic shapes
-    if torch.compiler.is_compiling() or (rows, cols) != (padded_rows, padded_cols):
-        padded = torch.zeros(
-            (padded_rows, padded_cols),
-            device=input_matrix.device,
-            dtype=input_matrix.dtype,
-        )
-        padded[:rows, :cols] = input_matrix
+    # Pad unless the shape is provably aligned. statically_known_true adds no guard,
+    # so a dynamic row count under torch.compile pads for every value.
+    is_aligned = statically_known_true(rows == padded_rows) and statically_known_true(
+        cols == padded_cols
+    )
 
-    # Rearrange the blocks
-    blocks = padded.view(n_row_blocks, 128, n_col_blocks, 4).permute(0, 2, 1, 3)
-    rearranged = blocks.reshape(-1, 4, 32, 4).transpose(1, 2).reshape(-1, 32, 16)
-    return rearranged.flatten()
+    padded = input_matrix
+    if not is_aligned:
+        pad = (0, padded_cols - cols, 0, padded_rows - rows)
+        if input_matrix.element_size() == 1:
+            # Pad the raw bytes: F.pad raises on float8_e8m0fnu, and torch.compile runs
+            # fills and copies of that dtype as eager ops outside the permute kernel.
+            padded = F.pad(input_matrix.view(torch.uint8), pad, value=0).view(
+                input_matrix.dtype
+            )
+        else:
+            padded = F.pad(input_matrix, pad, value=0)
+
+    # Eager, 1-byte scales stored row by row: copy each 4-column group as one int32
+    # word, 1.15x-2.03x faster than the byte permute below at 4096-81920 rows (GB300).
+    # Off while tracing: torch.compile cannot trace storage_offset() and keeps dtype
+    # views out of its kernel.
+    is_traced = torch.compiler.is_compiling() or is_fake(input_matrix)
+    can_view_as_int32 = (
+        not is_traced
+        and padded.element_size() == 1
+        and padded.stride() == (padded_cols, 1)
+        and padded.storage_offset() % 4 == 0
+    )
+    if can_view_as_int32:
+        words = padded.view(torch.uint8).view(torch.int32)
+        blocks = words.reshape(n_row_blocks, 4, 32, n_col_blocks).permute(0, 3, 2, 1)
+        return blocks.reshape(-1).view(torch.uint8).view(padded.dtype)
+
+    # All other layouts, dtypes, and compiled traces: single 5D permute.
+    blocks = padded.view(n_row_blocks, 4, 32, n_col_blocks, 4).permute(0, 3, 2, 1, 4)
+    return blocks.reshape(-1)
 
 
 def from_blocked(

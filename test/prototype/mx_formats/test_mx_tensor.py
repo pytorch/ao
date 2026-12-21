@@ -1021,6 +1021,113 @@ def test_to_blocked_from_blocked_roundtrip(shape, use_triton_kernel: bool):
     )
 
 
+def _scales_with_layout(raw: torch.Tensor, layout: str) -> torch.Tensor:
+    rows, cols = raw.shape
+    if layout == "col_major":
+        return raw.t().contiguous().t()
+    if layout == "col_slice":
+        wide = torch.zeros((rows, cols + 4), device=raw.device, dtype=raw.dtype)
+        wide[:, :cols] = raw
+        return wide[:, :cols]
+    if layout == "unaligned_offset":
+        flat = torch.zeros(raw.numel() + 1, device=raw.device, dtype=raw.dtype)
+        flat[1:] = raw.reshape(-1)
+        return flat[1:].view(rows, cols)
+    return raw
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [(0, 128), (128, 0), (1, 128), (64, 128), (128, 4), (256, 128), (300, 10)],
+)
+@pytest.mark.parametrize(
+    "layout", ["row_major", "col_major", "col_slice", "unaligned_offset"]
+)
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float8_e8m0fnu, torch.int32])
+def test_to_blocked_layouts_and_dtypes(shape, layout, dtype):
+    rows, cols = shape
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    if dtype == torch.int32:
+        raw = torch.randint(0, 255, shape, device=device, dtype=torch.int32)
+    else:
+        raw = torch.randint(0, 255, shape, device=device, dtype=torch.uint8).view(dtype)
+    scales = _scales_with_layout(raw, layout)
+
+    out = to_blocked(scales)
+    assert out.dtype == dtype
+    if rows == 0 or cols == 0:
+        assert out.shape == (0,)
+        return
+
+    if dtype == torch.int32:
+        assert torch.equal(from_blocked(out, rows, cols), scales)
+    else:
+        reconstructed = from_blocked(out.view(torch.uint8), rows, cols)
+        assert torch.equal(reconstructed, scales.view(torch.uint8))
+        # from_blocked drops the padding: equal byte sums mean the padding is zero.
+        assert (
+            out.view(torch.uint8).sum() == scales.contiguous().view(torch.uint8).sum()
+        )
+        if torch.cuda.is_available():
+            ref = to_blocked(scales.contiguous(), use_triton_kernel=True).view(
+                torch.uint8
+            )
+            assert torch.equal(out.view(torch.uint8), ref)
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize(
+    "layout", ["row_major", "col_major", "col_slice", "unaligned_offset"]
+)
+def test_to_blocked_compile_fullgraph(dynamic, layout):
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    torch._dynamo.reset()
+    compiled = torch.compile(to_blocked, dynamic=dynamic, fullgraph=True)
+    for rows, cols in ((16, 128), (128, 128), (300, 10), (4096, 128)):
+        raw = torch.randint(
+            0, 255, (rows, cols), device=device, dtype=torch.uint8
+        ).view(torch.float8_e8m0fnu)
+        scales = _scales_with_layout(raw, layout)
+        assert torch.equal(
+            compiled(scales).view(torch.uint8), to_blocked(scales).view(torch.uint8)
+        )
+
+
+@pytest.mark.parametrize("first_rows", [256, 200])
+def test_to_blocked_compile_dynamic_rows_no_guards(first_rows):
+    # Compile once with a dynamic row count and all guards dropped: the trace must not
+    # specialize on 128-row alignment.
+    torch._dynamo.reset()
+    compiled = torch.compile(
+        to_blocked,
+        fullgraph=True,
+        backend="aot_eager",
+        options={"guard_filter_fn": torch.compiler.skip_all_guards_unsafe},
+    )
+    for rows in (first_rows, 384, 300, 200):
+        scales = torch.randint(0, 255, (rows, 128), dtype=torch.uint8).view(
+            torch.float8_e8m0fnu
+        )
+        torch._dynamo.mark_dynamic(scales, 0)
+        assert torch.equal(
+            compiled(scales).view(torch.uint8), to_blocked(scales).view(torch.uint8)
+        )
+
+
+def test_to_blocked_compile_unbacked_rows():
+    # An unbacked size has no example value: comparing it directly to padded_rows raises.
+    torch._dynamo.reset()
+    compiled = torch.compile(to_blocked, fullgraph=True, backend="aot_eager")
+    for rows in (128, 200):
+        scales = torch.randint(0, 255, (rows, 128), dtype=torch.uint8).view(
+            torch.float8_e8m0fnu
+        )
+        torch._dynamo.decorators.mark_unbacked(scales, 0)
+        assert torch.equal(
+            compiled(scales).view(torch.uint8), to_blocked(scales).view(torch.uint8)
+        )
+
+
 @pytest.mark.skipif(
     not (torch.cuda.is_available() or torch.xpu.is_available()),
     reason="CUDA or XPU not available",
