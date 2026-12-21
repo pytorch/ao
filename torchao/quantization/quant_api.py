@@ -1418,15 +1418,16 @@ class IntxWeightOnlyConfig(AOBaseConfig):
     Configuration for quantizing weights to torch.intx, with 1 <= x <= 8.
     Weights are quantized with scales/zeros in a groupwise or channelwise
     manner using the number of bits specified by weight_dtype.
-    args:
-        `weight_dtype`: The dtype to use for weight quantization.  Must be torch.intx, where 1 <= x <= 8.
-        `granularity`: The granularity to use for weight quantization.  Must be PerGroup or PerAxis(0).
-        `mapping_type`: The type of mapping to use for the weight quantization.
+
+    Args:
+        weight_dtype: The dtype to use for weight quantization.  Must be torch.intx, where 1 <= x <= 8.
+        granularity: The granularity to use for weight quantization.  Must be PerGroup or PerAxis(0).
+        mapping_type: The type of mapping to use for the weight quantization.
             Must be one of MappingType.ASYMMETRIC or MappingType.SYMMETRIC.
-        `scale_dtype`: The dtype to use for the weight scale.
-        `intx_packing_format`: The format to use for the packed weight tensor (version 2 only).
-        `intx_choose_qparams_algorithm`: The algorithm to use for choosing the quantization parameters.
-        `version`: version of the config to use, only subset of above args are valid based on version, see note for more details.
+        scale_dtype: The dtype to use for the weight scale.
+        intx_packing_format: The format to use for the packed weight tensor (version 2 only).
+        intx_choose_qparams_algorithm: The algorithm to use for choosing the quantization parameters.
+        version: version of the config to use, only subset of above args are valid based on version, see note for more details.
 
     Example:
 
