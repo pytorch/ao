@@ -908,6 +908,38 @@ class TestFloat8Tensor(TorchAOIntegrationTestCase):
         assert param.data.qdata.data_ptr() == param_data.qdata.data_ptr()
         assert param.data.scale.data_ptr() == param_data.scale.data_ptr()
 
+    @unittest.skipIf(not torch.cuda.is_available(), "requires CUDA")
+    def test_slice_row_unaligned_scale(self):
+        """Row slices whose storage offset misaligns the scale must still work.
+
+        Slicing rows of a PerRow-quantized weight produces a scale view starting
+        at the sliced row. Offsets that are not a multiple of four fp32 scale
+        elements misalign the scale pointer; SM89 scaled_mm kernels fail with a
+        misaligned address error and other devices can return wrong results.
+        """
+        config = Float8DynamicActivationFloat8WeightConfig(granularity=PerRow())
+        dtype = torch.bfloat16
+        device = get_current_accelerator_device()
+        torch.manual_seed(0)
+        lin = torch.nn.Linear(256, 256, bias=False, device=device, dtype=dtype)
+        quantize_(lin, config)
+        x = torch.randn(4, 256, device=device, dtype=dtype)
+        bias = torch.randn(256, device=device, dtype=dtype)
+        for start in (1, 3):
+            sliced = lin.weight.narrow(0, start, 16)
+            ref = torch.nn.functional.linear(x, sliced.dequantize())
+            out = torch.nn.functional.linear(x, sliced)
+            self.assertTrue(
+                compute_error(out, ref) > 20,
+                f"row slice start={start} does not match dequantized reference",
+            )
+            bias_slice = bias.narrow(0, start, 16)
+            out_bias = torch.nn.functional.linear(x, sliced, bias_slice)
+            self.assertTrue(
+                compute_error(out_bias, ref + bias_slice) > 20,
+                f"row slice with bias start={start} does not match reference",
+            )
+
     @common_utils.parametrize("granularity", [PerTensor(), PerRow()])
     def test_slice_and_copy_similar_to_vllm(self, granularity):
         config = Float8DynamicActivationFloat8WeightConfig(granularity=granularity)
