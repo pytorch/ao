@@ -3,8 +3,11 @@
 #
 # This source code is licensed under the BSD 3-Clause license found in the
 # LICENSE file in the root directory of this source tree.
+import pickle
 import re
 import unittest
+import weakref
+from unittest.mock import patch
 
 import torch
 
@@ -292,6 +295,86 @@ class TestQuantFlow(TestCase):
         self.assertTrue(
             torch.allclose(zp_no_keepdim.float(), zp_keepdim.squeeze().float())
         )
+
+
+@common_utils.instantiate_parametrized_tests
+class TestPT2EMinMaxInputCache(TestCase):
+    observers = [pt2e_observer.MinMaxObserver, pt2e_observer.PerChannelMinMaxObserver]
+
+    @common_utils.parametrize("observer", observers)
+    def test_repeated_input_and_mutation(self, observer):
+        x = torch.tensor([[-1.0, 2.0], [3.0, 4.0]])
+        cached = observer.with_args(cache_unchanged_inputs=True)()
+        reference = observer()
+        with patch.object(torch, "aminmax", wraps=torch.aminmax) as reduce:
+            reference(x)
+            reference(x)
+            self.assertEqual(reduce.call_count, 2)
+            reduce.reset_mock()
+            self.assertIs(cached(x), x)
+            self.assertIs(cached(x), x)
+            self.assertEqual(reduce.call_count, 1)
+            x.view(-1)[0] = -10.0
+            cached(x)
+            cached(x)
+            self.assertEqual(reduce.call_count, 2)
+            y = torch.full_like(x, 20.0)
+            cached(y)
+            self.assertEqual(reduce.call_count, 3)
+        reference(x)
+        reference(y)
+        self.assertEqual(cached.state_dict(), reference.state_dict())
+        self.assertEqual(cached.calculate_qparams(), reference.calculate_qparams())
+
+    @common_utils.parametrize("observer", observers)
+    def test_reset_and_restore(self, observer):
+        x = torch.tensor([[-2.0, 1.0], [3.0, 4.0]])
+        obs = observer(cache_unchanged_inputs=True)
+        ref = observer()
+        ref(x)
+        obs(x)
+        obs.reset_min_max_vals()
+        obs(x)
+        self.assertEqual(obs.state_dict(), ref.state_dict())
+        obs.load_state_dict(observer().state_dict())
+        obs(x)
+        self.assertEqual(obs.state_dict(), ref.state_dict())
+        restored = pickle.loads(pickle.dumps(obs))
+        with patch.object(torch, "aminmax", wraps=torch.aminmax) as reduce:
+            restored(x)
+            restored(x)
+            self.assertEqual(reduce.call_count, 1)
+        self.assertEqual(restored.state_dict(), ref.state_dict())
+
+    @common_utils.parametrize("observer", observers)
+    def test_does_not_retain_inputs_or_cache_inference_tensors(self, observer):
+        obs = observer(cache_unchanged_inputs=True)
+        x = torch.ones(2, 2)
+        ref = weakref.ref(x)
+        obs(x)
+        del x
+        self.assertIsNone(ref())
+        with torch.inference_mode():
+            x = torch.ones(2, 2)
+            obs(x)
+            x.mul_(3)
+            obs(x)
+        self.assertEqual(obs.max_val, torch.full_like(obs.max_val, 3))
+
+    @common_utils.parametrize(
+        "observer",
+        [
+            pt2e_observer.MovingAverageMinMaxObserver,
+            pt2e_observer.MovingAveragePerChannelMinMaxObserver,
+        ],
+    )
+    def test_moving_average_updates_every_time(self, observer):
+        obs = observer(averaging_constant=0.5, cache_unchanged_inputs=True)
+        x = torch.ones(2, 2)
+        obs(torch.zeros_like(x))
+        obs(x)
+        obs(x)
+        self.assertEqual(obs.max_val, torch.full_like(obs.max_val, 0.75))
 
 
 class TestObserverStateDict(TestCase):

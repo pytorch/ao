@@ -16,6 +16,7 @@ the values observed during calibration (PTQ) or training (QAT).
 
 import operator
 import warnings
+import weakref
 from abc import ABCMeta, abstractmethod
 from collections import OrderedDict
 from functools import partial
@@ -440,7 +441,50 @@ class UniformQuantizationObserverBase(ObserverBase):
 _ObserverBase = UniformQuantizationObserverBase
 
 
-class MinMaxObserver(UniformQuantizationObserverBase):
+class _MinMaxObserverBase(UniformQuantizationObserverBase):
+    # Class defaults also cover observers pickled before caching was added.
+    cache_unchanged_inputs: bool = False
+    _cached_input: Optional[tuple[weakref.ReferenceType[torch.Tensor], int]] = None
+
+    def forward(self, x_orig):
+        """Update running extrema, optionally skipping a repeated eager input."""
+        if (
+            not self.cache_unchanged_inputs
+            or torch.compiler.is_compiling()
+            or x_orig.is_inference()
+        ):
+            return self._forward(x_orig)
+
+        # Only ordinary running extrema are idempotent. Moving averages
+        # override forward and must process every observation.
+        version = x_orig._version
+        cached = self._cached_input
+        if cached is not None and cached[0]() is x_orig and cached[1] == version:
+            return x_orig
+
+        result = self._forward(x_orig)
+        self._cached_input = (weakref.ref(x_orig), version)
+        return result
+
+    @abstractmethod
+    def _forward(self, x_orig):
+        pass
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        self._cached_input = None
+        super()._load_from_state_dict(*args, **kwargs)
+
+    def _apply(self, fn, recurse=True):
+        self._cached_input = None
+        return super()._apply(fn, recurse=recurse)
+
+    def __getstate__(self):
+        state = super().__getstate__()
+        state.pop("_cached_input", None)
+        return state
+
+
+class MinMaxObserver(_MinMaxObserverBase):
     r"""Observer module for computing the quantization parameters based on the
     running min and max values.
 
@@ -456,6 +500,9 @@ class MinMaxObserver(UniformQuantizationObserverBase):
         quant_min: Minimum quantization value. If unspecified, it will follow the 8-bit setup.
         quant_max: Maximum quantization value. If unspecified, it will follow the 8-bit setup.
         eps: Epsilon value for float32, Defaults to `torch.finfo(torch.float32).eps`.
+        cache_unchanged_inputs: If True, skip a repeated eager input with the same
+            tensor identity and version. Only enable when mutations bump the version
+            counter (e.g. not through ``.data`` or NumPy). Defaults to False.
 
     Given running min/max as :math:`x_\text{min}` and :math:`x_\text{max}`,
     scale :math:`s` and zero point :math:`z` are computed as:
@@ -517,8 +564,11 @@ class MinMaxObserver(UniformQuantizationObserverBase):
         factory_kwargs=None,
         eps=torch.finfo(torch.float32).eps,
         is_dynamic=False,
+        *,
+        cache_unchanged_inputs: bool = False,
         **kwargs,
     ) -> None:
+        self.cache_unchanged_inputs = cache_unchanged_inputs
         if not is_per_tensor(qscheme):
             raise NotImplementedError(
                 "MinMaxObserver's qscheme only support torch.per_tensor_symmetric \
@@ -558,8 +608,7 @@ class MinMaxObserver(UniformQuantizationObserverBase):
                                        quantization for quint8"
             )
 
-    def forward(self, x_orig):
-        r"""Records the running minimum and maximum of ``x``."""
+    def _forward(self, x_orig):
         if x_orig.numel() == 0:
             return x_orig
         x = x_orig.detach()  # avoid keeping autograd tape
@@ -580,6 +629,7 @@ class MinMaxObserver(UniformQuantizationObserverBase):
 
     def reset_min_max_vals(self):
         """Resets the min/max values."""
+        self._cached_input = None
         self.min_val.copy_(torch.tensor(float("inf")))
         self.max_val.copy_(torch.tensor(float("-inf")))
 
@@ -683,7 +733,7 @@ class MovingAverageMinMaxObserver(MinMaxObserver):
         return x_orig
 
 
-class PerChannelMinMaxObserver(UniformQuantizationObserverBase):
+class PerChannelMinMaxObserver(_MinMaxObserverBase):
     r"""Observer module for computing the quantization parameters based on the
     running per channel min and max values.
 
@@ -701,6 +751,9 @@ class PerChannelMinMaxObserver(UniformQuantizationObserverBase):
         quant_min: Minimum quantization value. If unspecified, it will follow the 8-bit setup.
         quant_max: Maximum quantization value. If unspecified, it will follow the 8-bit setup.
         eps: Epsilon value for float32, Defaults to `torch.finfo(torch.float32).eps`.
+        cache_unchanged_inputs: If True, skip a repeated eager input with the same
+            tensor identity and version. Only enable when mutations bump the version
+            counter (e.g. not through ``.data`` or NumPy). Defaults to False.
 
     The quantization parameters are computed the same way as in
     :class:`~torchao.quantization.pt2e.observer.MinMaxObserver`, with the difference
@@ -725,8 +778,11 @@ class PerChannelMinMaxObserver(UniformQuantizationObserverBase):
         factory_kwargs=None,
         eps=torch.finfo(torch.float32).eps,
         is_dynamic=False,
+        *,
+        cache_unchanged_inputs: bool = False,
         **kwargs,
     ) -> None:
+        self.cache_unchanged_inputs = cache_unchanged_inputs
         if not is_per_channel(qscheme):
             raise NotImplementedError(
                 "PerChannelMinMaxObserver's qscheme only support \
@@ -759,9 +815,6 @@ class PerChannelMinMaxObserver(UniformQuantizationObserverBase):
             raise NotImplementedError(
                 "Cannot reduce range for symmetric quantization for quint8"
             )
-
-    def forward(self, x_orig):
-        return self._forward(x_orig)
 
     def _forward(self, x_orig):
         if x_orig.numel() == 0:
@@ -847,6 +900,7 @@ class PerChannelMinMaxObserver(UniformQuantizationObserverBase):
 
     def reset_min_max_vals(self):
         """Resets the min/max values."""
+        self._cached_input = None
         self.min_val = torch.empty(0)
         self.max_val = torch.empty(0)
 
