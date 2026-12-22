@@ -24,6 +24,33 @@ from torchao.testing.pt2e.utils import PT2ENumericDebuggerTestCase
 torch._dynamo.config.cache_size_limit = 128
 
 
+class TestQuantizationComparisonResult(unittest.TestCase):
+    def test_rejects_different_output_structures(self):
+        from torchao.quantization.pt2e._numeric_debugger import (
+            QuantizationComparisonResult,
+        )
+
+        tensor = torch.tensor([1.0, 2.0])
+        for short, long in (
+            ([tensor], [tensor, tensor]),
+            ((tensor,), (tensor, tensor)),
+            ({"x": tensor}, {"x": tensor, "y": tensor}),
+        ):
+            for actual, ref in ((short, long), (long, short)):
+                with self.subTest(actual=actual, ref=ref):
+                    with self.assertRaisesRegex(ValueError, "Cannot compare tensors"):
+                        QuantizationComparisonResult(actual=actual, ref=ref)
+
+    def test_accepts_matching_nested_structure(self):
+        from torchao.quantization.pt2e._numeric_debugger import (
+            QuantizationComparisonResult,
+        )
+
+        outputs = {"x": [torch.tensor([1.0, 2.0])]}
+        result = QuantizationComparisonResult(actual=outputs, ref=outputs)
+        self.assertEqual(result.mse_loss["x"][0].item(), 0.0)
+
+
 @unittest.skipIf(IS_WINDOWS, "Windows not yet supported for torch.compile")
 class TestNumericDebuggerInfra(PT2ENumericDebuggerTestCase):
     def test_simple(self):
