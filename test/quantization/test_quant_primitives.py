@@ -978,6 +978,22 @@ class TestQuantPrimitives(unittest.TestCase):
         ).reshape(input.shape)
         self.assertFalse(torch.isnan(reconstructed).any())
 
+    def test_float8_zero_block_scale(self):
+        for dtype in (torch.float32, torch.bfloat16, torch.float16):
+            hp_tensor = torch.randn(4, 8, dtype=dtype)
+            hp_tensor[1].zero_()
+            scale = _choose_scale_float8(
+                hp_tensor,
+                float8_dtype=torch.float8_e4m3fn,
+                block_size=(1, 8),
+            )
+            self.assertEqual(scale.dtype, torch.float32)
+            self.assertTrue((scale > 0).all())
+            self.assertTrue(torch.isfinite(scale).all())
+            data = _quantize_affine_float8(hp_tensor, scale)
+            self.assertFalse(torch.isnan(data.float()).any())
+            self.assertTrue((data[1].float() == 0).all())
+
     def test_float8_blockwise_scaling(self):
         M, K = 512, 1024
         hp_tensor = torch.randn(M, K, dtype=torch.float)

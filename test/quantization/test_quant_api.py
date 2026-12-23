@@ -221,6 +221,20 @@ class TestQuantFlow(TestCase):
         self.assertIs(m.linear2.weight, w2_before)
         self.assertEqual(m(*example_inputs), ref)
 
+    @common_utils.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_float8_weight_only_zero_row_no_nan(self, dtype):
+        # All-zero output rows must quantize to zeros instead of NaN via a zero
+        # scale (0 / 0). See https://github.com/pytorch/ao/issues/5229.
+        lin = torch.nn.Linear(64, 32, bias=False, dtype=dtype)
+        with torch.no_grad():
+            lin.weight[0].zero_()
+        quantize_(lin, Float8WeightOnlyConfig())
+        x = torch.randn(2, 64, dtype=dtype)
+        with torch.no_grad():
+            y = lin(x)
+        self.assertFalse(torch.isnan(y).any())
+        self.assertTrue((y[:, 0] == 0).all())
+
     def test_dynamic_quant_gpu_singleline(self):
         if is_ROCM():
             self.skipTest("Don't test CPU for ROCM version of torch")
