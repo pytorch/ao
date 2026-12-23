@@ -36,7 +36,9 @@ from torchao.quantization.quantize_.common import (
 )
 from torchao.utils import TorchAOBaseTensor, fill_defaults
 
-E4M3_EPS = torch.finfo(torch.float8_e4m3fn).tiny
+# Smallest positive subnormal value representable in float8_e4m3fn (2^-9).
+# Using the smallest normal (2^-6) floors small block scales too aggressively.
+E4M3_EPS = 2**-9
 
 aten = torch.ops.aten
 

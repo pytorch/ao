@@ -15,6 +15,7 @@ from torchao.prototype.mx_formats.constants import (
 from torchao.prototype.mx_formats.nvfp4_tensor import (
     NVFP4Tensor,
     QuantizeTensorToNVFP4Kwargs,
+    nvfp4_quantize,
     per_tensor_amax_to_scale,
     unpack_uint4,
 )
@@ -24,6 +25,25 @@ from torchao.testing.utils import skip_if_rocm
 from torchao.utils import is_sm_at_least_100
 
 torch.manual_seed(2)
+
+
+def test_nvfp4_quantize_uses_e4m3_subnormal_scale():
+    # A block scale below the smallest normal e4m3 value (2^-6) but above the
+    # smallest subnormal (2^-9) must not be clamped up to 2^-6.
+    min_normal = torch.finfo(torch.float8_e4m3fn).tiny
+    x = torch.full((1, 16), 0.03, dtype=torch.float32)
+    x[0, 0] = -0.03
+    scales, _ = nvfp4_quantize(x, block_size=16)
+    scale = scales.to(torch.float32)
+    assert (scale > 0).all()
+    assert (scale < min_normal).all()
+
+    # Two-level quantization applies the same floor to scaled block scales.
+    per_tensor_scale = torch.tensor([2.0])
+    scales2, _ = nvfp4_quantize(x, block_size=16, per_tensor_scale=per_tensor_scale)
+    scale2 = scales2.to(torch.float32)
+    assert (scale2 > 0).all()
+    assert (scale2 < min_normal).all()
 
 
 @pytest.mark.parametrize(
