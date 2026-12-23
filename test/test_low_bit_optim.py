@@ -484,6 +484,43 @@ class TestOptim(TestCase):
         for p1, p2 in zip(model1.parameters(), model2.parameters()):
             torch.testing.assert_close(p2, p1)
 
+    @pytest.mark.skipif(
+        not torch.cuda.is_available() and not torch.xpu.is_available(),
+        reason="optim CPU offload requires CUDA or XPU",
+    )
+    def test_optim_cpu_offload_param_groups_after_load_state_dict(self):
+        device = _DEVICES[-1]
+        model1 = nn.Sequential(
+            nn.Linear(32, 1024, bias=True), nn.ReLU(), nn.Linear(1024, 128, bias=True)
+        ).to(device)
+        optim1 = optim.CPUOffloadOptimizer(
+            model1.parameters(), torch.optim.AdamW, lr=0.01
+        )
+
+        x = torch.randn(4, 32, device=device)
+        model1(x).sum().backward()
+        optim1.step()
+        optim1.zero_grad()
+        state_dict = optim1.state_dict()
+
+        model2 = copy.deepcopy(model1)
+        optim2 = optim.CPUOffloadOptimizer(
+            model2.parameters(), torch.optim.AdamW, lr=0.01
+        )
+        optim2.load_state_dict(state_dict)
+
+        # Updating LR through param_groups must reach the on-device optimizer
+        # after load_state_dict, not just the offloaded optimizers.
+        for group in optim2.param_groups:
+            group["lr"] = 0.001
+
+        assert optim2.d_opt is not None
+        for group in optim2.d_opt.param_groups:
+            self.assertEqual(group["lr"], 0.001)
+        for opt in optim2.optim_dict.values():
+            for group in opt.param_groups:
+                self.assertEqual(group["lr"], 0.001)
+
     @parametrize("device", _DEVICES)
     def test_optim_bf16_stochastic_round_correctness(self, device):
         torch.manual_seed(2024)
