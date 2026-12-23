@@ -11,7 +11,7 @@ from typing import Optional
 import torch
 from torch import Tensor
 
-from ..utils import channel_bucketize
+from ..utils import channel_bucketize, smallest_positive_value
 from .proxmap import ProxMap
 
 
@@ -86,7 +86,7 @@ class ProxPARQ(ProxMap):
                 self.steepness,
                 self.anneal_center,
             )
-            inv_slope = max(torch.finfo(p.dtype).tiny, inv_slope)
+            inv_slope = max(smallest_positive_value(p.dtype), inv_slope)
             # it is important to clamp idx-1 and then clamping idx itself
             # idx_1[k] == idx[k] iff p[k] > Q.max() or p[k] <= Q.min()
             if dim is None:

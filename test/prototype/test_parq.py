@@ -31,7 +31,9 @@ from torchao.prototype.parq.quant.config_torchao import (
     _attach_hf_quantization_config,
     _is_hf_model,
 )
+from torchao.prototype.parq.quant.uniform import AsymUnifQuantizer
 from torchao.prototype.parq.quant.uniform_torchao import _BIT_WIDTH_TO_DTYPE
+from torchao.prototype.parq.utils import smallest_positive_value
 from torchao.quantization.granularity import PerAxis, PerGroup
 from torchao.quantization.qat import IntxFakeQuantizeConfig, QATConfig
 from torchao.quantization.quant_api import (
@@ -291,6 +293,18 @@ def apply_activation_quantization(
 class TestPARQuantization(common_utils.TestCase):
     def setUp(self):
         torch.manual_seed(123)
+
+    def test_uniform_quantizers_use_subnormal_floor(self):
+        self.assertEqual(smallest_positive_value(torch.float8_e4m3fn), 2**-9)
+        p = torch.full((4,), 1e-40, dtype=torch.float32)
+        for quantizer, b in (
+            (UnifQuantizer(), 2),
+            (AsymUnifQuantizer(), 2),
+            (TernaryUnifQuantizer(), 0),
+        ):
+            q, _ = quantizer.quantize(p, b)
+            self.assertTrue(torch.isfinite(q).all())
+            self.assertGreater(q.abs().min().item(), 0)
 
     @common_utils.parametrize("b", [0, 1, 2, 4])
     @common_utils.parametrize("unif_quant", [True, False])

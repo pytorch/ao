@@ -25,6 +25,12 @@ def is_dtensor(x):
     return HAS_DTENSOR and isinstance(x, DTensor)
 
 
+def smallest_positive_value(dtype: torch.dtype) -> float:
+    """Smallest positive subnormal value representable in ``dtype``."""
+    finfo = torch.finfo(dtype)
+    return finfo.smallest_normal * finfo.eps
+
+
 def channel_bucketize(input: Tensor, boundaries: Tensor, right: bool = False) -> Tensor:
     """Bucketize each input row against its sorted boundary row.
 
