@@ -153,9 +153,14 @@ class CPUOffloadOptimizer(Optimizer):
     def param_groups(self):
         # each param group will only has 1 parameter
         # TODO: we might want to return the original param_groups instead.
+        # Use d_opt.param_groups when present: load_state_dict() replaces the
+        # on-device optimizer's groups, so self.d_param_groups would be stale.
+        on_device_param_groups = (
+            self.d_opt.param_groups if self.d_opt is not None else self.d_param_groups
+        )
         return sum(
             (optim.param_groups for optim in self.optim_dict.values()),
-            start=self.d_param_groups,
+            start=on_device_param_groups,
         )
 
     def state_dict(self):
