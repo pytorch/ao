@@ -156,6 +156,31 @@ class TestFloat8TrainingTensor:
             assert fp8_a_transposed._axiswise_dim == expected_axiswise_dim
             assert fp8_b_t._axiswise_dim == expected_axiswise_dim
 
+    def test_detach_preserves_axiswise_dim(self):
+        fp8_3d = Float8TrainingTensor(
+            torch.randn(2, 4, 8).to(torch.float8_e4m3fn),
+            torch.ones(2, 4, 1),
+            torch.float32,
+            None,
+            axiswise_dim=-1,
+        )
+        detached = fp8_3d.detach()
+        assert detached._axiswise_dim == -1
+        viewed = detached.view(-1, 8)
+        assert viewed.shape == (8, 8)
+        assert viewed._scale.shape == (8, 1)
+        assert viewed._axiswise_dim == -1
+
+        fp8_2d = Float8TrainingTensor(
+            torch.randn(4, 8).to(torch.float8_e4m3fn),
+            torch.ones(1, 8),
+            torch.float32,
+            None,
+            axiswise_dim=0,
+        )
+        assert fp8_2d.detach()._axiswise_dim == 0
+        assert fp8_2d.detach().t()._axiswise_dim == -1
+
     @pytest.mark.parametrize("shape", [(8, 16), (4, 8, 16), (2, 4, 8, 16)])
     @pytest.mark.parametrize("axiswise_dim", [0, -1])
     @pytest.mark.parametrize("round_scales_to_power_of_2", [True, False])
