@@ -13,8 +13,8 @@ This approach achieves 10% - 25% tokens/second speedup for DeepSeekV3 16b traini
 
 In this tutorial, we will show 2 ways to use MXFP8 expert parallel training:
 
-1. :ref:`Training with torchtitan`, using torchtitan's native integration with torchao.
-2. :ref:`Training with torchao directly`, to integrate MXFP8 expert parallelism into your own training code.
+1. :ref:`eager_tutorials/mxfp8_expert_parallel_training:Training with torchtitan`, using torchtitan's native integration with torchao.
+2. :ref:`eager_tutorials/mxfp8_expert_parallel_training:Training with torchao directly`, to integrate MXFP8 expert parallelism into your own training code.
 
 
 MXFP8 Expert Parallel APIs

@@ -32,7 +32,7 @@ First, install vLLM with torchao support:
     pip install vllm --pre --extra-index-url https://download.pytorch.org/whl/nightly/vllm/
     pip install --pre torchao --index-url https://download.pytorch.org/whl/nightly/cu128
 
-To serve in vLLM, we're using the model we quantized and pushed to Hugging Face hub in the previous step :ref:`Post-training Quantization with HuggingFace`.
+To serve in vLLM, we're using the model we quantized and pushed to Hugging Face hub in the previous step :ref:`eager_tutorials/serving:Post-training Quantization with HuggingFace`.
 
 .. code-block:: bash
 
@@ -51,7 +51,7 @@ To serve in vLLM, we're using the model we quantized and pushed to Hugging Face 
         "max_tokens": 32768
     }'
 
-Serving a float8 dynamic quantized model with vLLM shows 36% VRAM reduction, 1.15x-1.2x inference speedup and little to no accuracy impact on H100. :ref:`Memory Benchmarking` and :ref:`Performance Benchmarking` for more details.
+Serving a float8 dynamic quantized model with vLLM shows 36% VRAM reduction, 1.15x-1.2x inference speedup and little to no accuracy impact on H100. :ref:`eager_tutorials/serving:Memory Benchmarking` and :ref:`eager_tutorials/serving:Performance Benchmarking` for more details.
 
 .. note::
     For more information on vLLM Integration, please refer to the detailed guide :ref:`torchao_vllm_integration`.
