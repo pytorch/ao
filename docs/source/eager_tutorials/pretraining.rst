@@ -14,8 +14,8 @@ and up to `1.34-1.43x speedups <https://pytorch.org/blog/accelerating-large-scal
 
 In this tutorial, we will show 2 ways to use the **torchao.float8** recipes for pre-training:
 
-1. :ref:`Pre-training with torchtitan`, the offical PyTorch pre-training framework with native torchao integration.
-2. :ref:`Pre-training with torchao directly`, to integrate torchao's float8 training recipes into your own pre-training code.
+1. :ref:`eager_tutorials/pretraining:Pre-training with torchtitan`, the offical PyTorch pre-training framework with native torchao integration.
+2. :ref:`eager_tutorials/pretraining:Pre-training with torchao directly`, to integrate torchao's float8 training recipes into your own pre-training code.
 
 
 Pre-training with torchtitan

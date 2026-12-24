@@ -70,6 +70,10 @@ suppress_warnings = [
 ]
 ###
 
+# Prefix section labels with the document name so that common titles such as
+# "Conclusion" do not clash across pages.
+autosectionlabel_prefix_document = True
+
 napoleon_use_ivar = True
 napoleon_numpy_docstring = False
 napoleon_google_docstring = True
