@@ -27,6 +27,21 @@ from torchao.utils import is_sm_at_least_100
 torch.manual_seed(2)
 
 
+def test_nvfp4_tiny_global_scale_roundtrip():
+    # With per_tensor_scale=2**-120 and block_scale=2**-9, the combined
+    # reciprocal is 2**129, above the FP32 max. Zero inputs must still
+    # reconstruct as zero and non-zero inputs exactly.
+    g = torch.tensor(2.0**-120, dtype=torch.float32)
+    v = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        dtype=torch.float32,
+    )
+    x = v.reshape(1, 16) * g * 2**-9
+    q = NVFP4Tensor.to_nvfp4(x, per_tensor_scale=g)
+    y = q.dequantize(torch.float32)
+    assert torch.equal(x, y)
+
+
 def test_nvfp4_quantize_uses_e4m3_subnormal_scale():
     # A block scale below the smallest normal e4m3 value (2^-6) but above the
     # smallest subnormal (2^-9) must not be clamped up to 2^-6.

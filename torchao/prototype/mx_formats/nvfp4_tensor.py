@@ -845,6 +845,16 @@ def nvfp4_quantize(
         # to match the MSLK triton kernel numerics: x * (global_scale / fp8_scale)
         reciprocal_scale = (1.0 / per_tensor_scale) / scaled_block_scales_fp32
         data_scaled = data_hp * reciprocal_scale.unsqueeze(-1)
+        # The combined reciprocal can overflow the FP32 range for very small
+        # per-tensor and block scales even though the scaled data is in range.
+        # Fall back to dividing by each scale separately in that case.
+        scale_is_finite = torch.isfinite(reciprocal_scale).unsqueeze(-1)
+        data_scaled = torch.where(
+            scale_is_finite,
+            data_scaled,
+            (data_hp / per_tensor_scale.unsqueeze(-1))
+            / scaled_block_scales_fp32.unsqueeze(-1),
+        )
         out_scales = scaled_block_scales_fp8
 
     data_scaled = torch.clamp(data_scaled, -F4_E2M1_MAX, F4_E2M1_MAX)
