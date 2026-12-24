@@ -10,6 +10,7 @@ from typing import Optional
 import torch
 from torch import Tensor
 
+from ..utils import smallest_positive_value
 from .quantizer import Quantizer
 
 
@@ -84,7 +85,7 @@ class UnifQuantizer(Quantizer):
             q = p.detach().clone()
             mean = torch.zeros(1, dtype=p.dtype, device=p.device)
         q_max = get_q_max(q, b, dim=dim, scale_method=self.scale_method)
-        q_max.clamp_(min=torch.finfo(q.dtype).tiny)
+        q_max.clamp_(min=smallest_positive_value(q.dtype))
 
         # clamp to quantization range
         q.copy_(torch.minimum(torch.maximum(q, -q_max), q_max))
@@ -162,7 +163,7 @@ class AsymUnifQuantizer(Quantizer):
         int_min = -(2 ** (b - 1))
         int_max = 2 ** (b - 1) - 1
         s = (q_max - q_min) / (int_max - int_min)
-        s.clamp_(min=torch.finfo(q.dtype).tiny)
+        s.clamp_(min=smallest_positive_value(q.dtype))
 
         zero_point = q_min.div_(s).round_()
         q.div_(s).round_().sub_(zero_point).add_(zero_point).mul_(s)
@@ -198,7 +199,7 @@ class TernaryUnifQuantizer(Quantizer):
             mean = torch.zeros(1, dtype=p.dtype, device=p.device)
 
         q_max = get_q_max(q, b, dim=dim, scale_method="max")
-        q_max.clamp_(min=torch.finfo(q.dtype).tiny)
+        q_max.clamp_(min=smallest_positive_value(q.dtype))
         s = q_max / 1.5
         q.div_(s).round_().clamp_(min=-1, max=1).mul_(s)
 
