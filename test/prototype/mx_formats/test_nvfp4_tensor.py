@@ -27,7 +27,8 @@ from torchao.utils import is_sm_at_least_100
 torch.manual_seed(2)
 
 
-def test_nvfp4_tiny_global_scale_roundtrip():
+@pytest.mark.parametrize("is_swizzled_scales", [False, True])
+def test_nvfp4_tiny_global_scale_roundtrip(is_swizzled_scales):
     # With per_tensor_scale=2**-120 and block_scale=2**-9, the combined
     # reciprocal is 2**129, above the FP32 max. Zero inputs must still
     # reconstruct as zero and non-zero inputs exactly.
@@ -37,7 +38,22 @@ def test_nvfp4_tiny_global_scale_roundtrip():
         dtype=torch.float32,
     )
     x = v.reshape(1, 16) * g * 2**-9
-    q = NVFP4Tensor.to_nvfp4(x, per_tensor_scale=g)
+    q = NVFP4Tensor.to_nvfp4(
+        x, per_tensor_scale=g, is_swizzled_scales=is_swizzled_scales
+    )
+    y = q.dequantize(torch.float32)
+    assert torch.equal(x, y)
+
+
+def test_nvfp4_tiny_per_expert_global_scale_roundtrip():
+    g = torch.tensor(2.0**-120, dtype=torch.float32)
+    v = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        dtype=torch.float32,
+    )
+    x = v.repeat(2, 2).reshape(2, 2, 16) * g * 2**-9
+    per_tensor_scale = torch.full((2, 1, 1), g.item(), dtype=torch.float32)
+    q = NVFP4Tensor.to_nvfp4(x, per_tensor_scale=per_tensor_scale)
     y = q.dequantize(torch.float32)
     assert torch.equal(x, y)
 
