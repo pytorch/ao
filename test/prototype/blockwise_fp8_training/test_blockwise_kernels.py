@@ -24,7 +24,13 @@ from torchao.prototype.blockwise_fp8_training.kernels import (
     triton_fp8_gemm_1x128_128x1,
     triton_fp8_gemm_1x128_128x128,
 )
-from torchao.utils import is_MI300, is_MI350, is_ROCM, is_sm_at_least_89, is_sm_at_least_90
+from torchao.utils import (
+    is_MI300,
+    is_MI350,
+    is_ROCM,
+    is_sm_at_least_89,
+    is_sm_at_least_90,
+)
 
 BLOCKWISE_SIZE_MNK = [
     # (128, 128, 128),
