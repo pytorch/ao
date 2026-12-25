@@ -24,7 +24,13 @@ from torchao.prototype.blockwise_fp8_training.kernels import (
     triton_fp8_gemm_1x128_128x1,
     triton_fp8_gemm_1x128_128x128,
 )
-from torchao.utils import is_MI300, is_MI350, is_ROCM, is_sm_at_least_90
+from torchao.utils import (
+    is_MI300,
+    is_MI350,
+    is_ROCM,
+    is_sm_at_least_89,
+    is_sm_at_least_90,
+)
 
 BLOCKWISE_SIZE_MNK = [
     # (128, 128, 128),
@@ -266,6 +272,33 @@ def test_triton_quantize_fp8_weight_quant_rhs(M, K, block_size: int):
         rtol=0,
         msg=f"Scales differ: max diff = {(triton_scale - ref_scale).abs().max().item()}",
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.skipif(not is_sm_at_least_89(), reason="requires sm89+")
+@pytest.mark.parametrize("K", [128, 129, 200])
+@pytest.mark.parametrize("rhs_block_size", [(128, 1), (128, 128)])
+def test_triton_fp8_gemm_partial_k_tile(K, rhs_block_size):
+    # Regression test: when K is not divisible by BLOCK_SIZE_K (128), the
+    # K-tail mask must advance with the K-loop instead of reloading
+    # out-of-bounds elements in later iterations.
+    torch.manual_seed(0)
+    M, N = 128, 128
+    k_blocks = (K + 127) // 128
+    a = torch.randn(M, K, device="cuda").to(torch.float8_e4m3fn)
+    b = torch.randn(N, K, device="cuda").to(torch.float8_e4m3fn).t()
+    # Unit scales; a_s is column-major and b is column-major, as required
+    # by the GEMM wrappers.
+    a_s = torch.ones(k_blocks, M, device="cuda").t()
+    if rhs_block_size == (128, 1):
+        b_s = torch.ones(k_blocks, N, device="cuda")
+        gemm = triton_fp8_gemm_1x128_128x1
+    else:
+        b_s = torch.ones(k_blocks, (N + 127) // 128, device="cuda")
+        gemm = triton_fp8_gemm_1x128_128x128
+    out = gemm(a, b, a_s, b_s, out_dtype=torch.float32)
+    ref = a.float() @ b.float()
+    torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")

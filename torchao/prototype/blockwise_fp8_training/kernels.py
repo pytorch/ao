@@ -240,9 +240,9 @@ def triton_fp8_gemm_1x128_128x128_kernel(
     a_s_base_ptr = a_s_ptr + offs_m * a_s_stride_dim_0
     b_s_base_ptr = b_s_ptr + (offs_n // BLOCK_SIZE_K) * b_s_stride_dim_1
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-    a_mask = (offs_m[:, None] < M) & (offs_k[None, :] < K)
-    b_mask = (offs_k[:, None] < K) & (offs_n[None, :] < N)
     for k in range(0, k_num_blocks):
+        a_mask = (offs_m[:, None] < M) & (offs_k[None, :] < K - k * BLOCK_SIZE_K)
+        b_mask = (offs_k[:, None] < K - k * BLOCK_SIZE_K) & (offs_n[None, :] < N)
         a = tl.load(a_ptrs, mask=a_mask, other=0.0)
         b = tl.load(b_ptrs, mask=b_mask, other=0.0)
 
@@ -358,10 +358,10 @@ def triton_fp8_gemm_1x128_128x1_kernel(
 
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
     for k in range(0, k_num_blocks):
-        a_mask = (offs_m[:, None] < M) & (offs_k[None, :] < K)
+        a_mask = (offs_m[:, None] < M) & (offs_k[None, :] < K - k * BLOCK_SIZE_K)
         a = tl.load(a_ptrs, mask=a_mask, other=0.0)
 
-        b_mask = (offs_k[:, None] < K) & (offs_n[None, :] < N)
+        b_mask = (offs_k[:, None] < K - k * BLOCK_SIZE_K) & (offs_n[None, :] < N)
         b = tl.load(b_ptrs, mask=b_mask, other=0.0)
 
         # Reciprocal scales to scale back to dynamic range of output dtype
