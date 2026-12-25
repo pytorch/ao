@@ -696,7 +696,13 @@ def test_triton_mxfp4_dequant_dim0(M, K, out_dtype):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 @pytest.mark.skipif(not has_triton(), reason="unsupported without triton")
 def test_triton_mxfp4_torch_compile():
-    x = torch.randn(128, 256, dtype=torch.bfloat16, device="cuda")
+    # Inductor skips BF16 graphs on devices without native BF16 support.
+    dtype = (
+        torch.bfloat16
+        if torch.cuda.is_bf16_supported(including_emulation=False)
+        else torch.float32
+    )
+    x = torch.randn(128, 256, dtype=dtype, device="cuda")
     q_c = torch.compile(triton_to_mxfp4_dim0, fullgraph=True)
     dq_c = torch.compile(triton_mxfp4_dequant_dim0, fullgraph=True)
 
@@ -709,10 +715,8 @@ def test_triton_mxfp4_torch_compile():
         scales.view(torch.uint8), scales_ref.view(torch.uint8), rtol=0, atol=0
     )
 
-    hp = dq_c(qdata, scales, torch.bfloat16, scale_block_size=32)
-    hp_ref = triton_mxfp4_dequant_dim0(
-        qdata, scales, torch.bfloat16, scale_block_size=32
-    )
+    hp = dq_c(qdata, scales, dtype, scale_block_size=32)
+    hp_ref = triton_mxfp4_dequant_dim0(qdata, scales, dtype, scale_block_size=32)
     torch.testing.assert_close(hp, hp_ref, rtol=0, atol=0)
 
 
