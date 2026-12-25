@@ -18,6 +18,14 @@ from torch.testing._internal.common_utils import (
 )
 
 
+def _is_fp8_quant_available():
+    """Check if FP8 SDPA quantization Triton kernels can run (SM89+ CUDA)."""
+    if not torch.cuda.is_available():
+        return False
+    major, minor = torch.cuda.get_device_capability()
+    return (major, minor) >= (8, 9)
+
+
 def _is_fp8_sdpa_available():
     """Check if FP8 SDPA is available (requires CUDA and FA3 support)."""
     if not torch.cuda.is_available():
@@ -237,6 +245,70 @@ class TestFP8SDPAInference(TestCase):
 
         self.assertEqual(out.shape, (B, H, S, D))
         self.assertFalse(torch.isnan(out).any())
+
+    @unittest.skipIf(
+        not _is_fp8_quant_available(), "FP8 quantization requires CUDA SM89+"
+    )
+    def test_quantize_large_tensor_int64_offsets(self):
+        """Regression test for #5251: >2^31 element offsets must not overflow int32."""
+        from torchao.prototype.fp8_sdpa_inference.fp8_sdpa_quantization import (
+            fp8_sdpa_quantize_func,
+            kv_quantize_func,
+            q_quantize_func,
+        )
+
+        free_bytes, _ = torch.cuda.mem_get_info()
+        if free_bytes < 8 * (1024**3):
+            self.skipTest("Requires at least 8 GiB free CUDA memory")
+
+        # Match the reported layout boundary: stride_b = 32 * 32768 * 128 = 134,217,728,
+        # so pid_b = 16 reaches 16 * 134,217,728 = 2^31 (signed int32 overflow).
+        x = torch.zeros((17, 32, 32768, 128), device="cuda", dtype=torch.bfloat16)
+        x[0, 0, 0, 0] = 112.0
+        x[16, 31, -1, -1] = -224.0
+
+        x_fp8, x_descale = q_quantize_func(x)
+        self.assertAlmostEqual(x_descale[0, 0].item(), 112.0 / 448.0, places=5)
+        self.assertAlmostEqual(x_descale[16, 31].item(), 224.0 / 448.0, places=5)
+        self.assertEqual(x_fp8[16, 31, -1, -1].float().item(), -448.0)
+        del x, x_fp8, x_descale
+        torch.cuda.empty_cache()
+
+        free_bytes, _ = torch.cuda.mem_get_info()
+        if free_bytes >= 14 * (1024**3):
+            # Test kv_quantize_func across >2^31 elements (257 * 4 * 16384 * 128 = 2,155,872,256)
+            shape_kv = (257, 4, 16384, 128)
+            k = torch.zeros(shape_kv, device="cuda", dtype=torch.bfloat16)
+            v = torch.zeros(shape_kv, device="cuda", dtype=torch.bfloat16)
+            k[256, 3, -1, -1] = 224.0
+            v[256, 3, -1, -1] = -112.0
+            k_fp8, v_fp8, k_descale, v_descale = kv_quantize_func(k, v)
+            self.assertAlmostEqual(k_descale[256, 3].item(), 224.0 / 448.0, places=5)
+            self.assertAlmostEqual(v_descale[256, 3].item(), 112.0 / 448.0, places=5)
+            self.assertEqual(k_fp8[256, 3, -1, -1].float().item(), 448.0)
+            self.assertEqual(v_fp8[256, 3, -1, -1].float().item(), -448.0)
+            del k, v, k_fp8, v_fp8, k_descale, v_descale
+            torch.cuda.empty_cache()
+
+        free_bytes, _ = torch.cuda.mem_get_info()
+        if free_bytes >= 20 * (1024**3):
+            # Test fused qkv_quantize_func via fp8_sdpa_quantize_func across >2^31 elements
+            shape_qkv = (257, 4, 16384, 128)
+            q = torch.zeros(shape_qkv, device="cuda", dtype=torch.bfloat16)
+            k = torch.zeros(shape_qkv, device="cuda", dtype=torch.bfloat16)
+            v = torch.zeros(shape_qkv, device="cuda", dtype=torch.bfloat16)
+            q[256, 3, -1, 0] = 448.0
+            k[256, 3, -1, 1] = -224.0
+            v[256, 3, -1, 2] = 112.0
+            q_fp8, k_fp8, v_fp8, q_d, k_d, v_d = fp8_sdpa_quantize_func(q, k, v)
+            self.assertAlmostEqual(q_d[256, 3].item(), 1.0, places=5)
+            self.assertAlmostEqual(k_d[256, 3].item(), 0.5, places=5)
+            self.assertAlmostEqual(v_d[256, 3].item(), 0.25, places=5)
+            self.assertEqual(q_fp8[256, 3, -1, 0].float().item(), 448.0)
+            self.assertEqual(k_fp8[256, 3, -1, 1].float().item(), -448.0)
+            self.assertEqual(v_fp8[256, 3, -1, 2].float().item(), 448.0)
+            del q, k, v, q_fp8, k_fp8, v_fp8, q_d, k_d, v_d
+            torch.cuda.empty_cache()
 
 
 if __name__ == "__main__":
