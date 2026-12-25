@@ -196,7 +196,7 @@ we define a simplified MoE layer without a real router (we will use fake token-e
 Key requirements:
 
 * Expert weights must be implemented as a 3d nn.Parameter so we can use a grouped GEMM for computation.
-* Use :code:`_to_mxfp8_then_scaled_grouped_mm` from :code:`torchao.prototype.moe_training.scaled_grouped_mm` to do the routed expert computation.
+* Use :code:`_to_mxfp8_then_scaled_grouped_mm` from :code:`torchao.prototype.moe_training.mxfp8_grouped_mm` to do the routed expert computation.
 
 .. code:: py
 
@@ -231,7 +231,7 @@ Key requirements:
             # MXTensor inputs (pre-quantized prior to the all2all - shown later)
             # to use MXFP8 grouped GEMM, for ~2x speedup over BF16 grouped GEMM!
             # The `wgrad_with_hp` recipe required for MXFP8 expert parallelism (more details later in the tutorial)
-            from torchao.prototype.moe_training.scaled_grouped_mm import (
+            from torchao.prototype.moe_training.mxfp8_grouped_mm import (
                 _to_mxfp8_then_scaled_grouped_mm as mxfp8_gmm,
             )
             h = F.silu(mxfp8_gmm(x, w1.transpose(-2, -1), offs=offsets, wgrad_with_hp=True))

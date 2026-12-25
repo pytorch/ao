@@ -34,7 +34,7 @@ Usage
 
 ```python
 from torchao.prototype.quantized_training import int8_weight_only_quantized_training
-from torchao.prototype.low_bit_optim import _AdamW
+from torchao.optim import _AdamW
 from torchao import quantize_
 
 model = ...
@@ -43,7 +43,7 @@ quantize_(model, int8_weight_only_quantized_training())
 optim = _AdamW(model.parameters(), lr=3e-4)
 ```
 
-Only `torch.optim.Adam` and optimizers from `torchao.prototype.low_bit_optim` are known to work with quantized training in this folder. This is because we implement stochastic rounding logic within tensor subclass instead of the optimizer. We provide `torchao.prototype.low_bit_optim._AdamW` as an alternative to `torch.optim.AdamW` specifically for this purpose.
+Only `torch.optim.Adam` and optimizers from `torchao.optim` are known to work with quantized training in this folder. This is because we implement stochastic rounding logic within tensor subclass instead of the optimizer. We provide `torchao.optim._AdamW` as an alternative to `torch.optim.AdamW` specifically for this purpose.
 
 See [#644](https://github.com/pytorch/ao/pull/644) for some early results.
 
