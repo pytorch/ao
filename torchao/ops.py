@@ -40,6 +40,12 @@ lib.define(
 lib.define(
     "float8_linear_cpu(Tensor input, Tensor input_scales, Tensor weight, Tensor weight_scales, Tensor? bias, ScalarType output_dtype) -> Tensor"
 )
+lib.define(
+    "nvfp4_linear_cpu(Tensor input, Tensor weight_qdata, Tensor weight_scale, Tensor? per_tensor_scale, bool is_swizzled_scales, Tensor? bias, ScalarType out_dtype) -> Tensor"
+)
+lib.define(
+    "nvfp4_scaled_mm_cpu(Tensor act_qdata, Tensor act_scale, Tensor weight_qdata, Tensor weight_scale, Tensor? scale_result, bool act_swizzled, bool weight_swizzled, Tensor? bias, ScalarType out_dtype) -> Tensor"
+)
 
 
 def register_custom_op(name):
@@ -407,3 +413,106 @@ def _(
     assert weight.dim() in (2, 4)
     N = weight.size(0) * weight.size(3) if weight.dim() == 4 else weight.size(0)
     return input.new_empty(*input.shape[:-1], N, dtype=out_dtype)
+
+
+def nvfp4_linear_cpu(
+    input: Tensor,
+    weight_qdata: Tensor,
+    weight_scale: Tensor,
+    per_tensor_scale: Optional[Tensor],
+    is_swizzled_scales: bool,
+    bias: Optional[Tensor],
+    out_dtype: torch.dtype,
+) -> Tensor:
+    """
+    Weight-only NVFP4 linear operator on CPU.
+    Args:
+        input: input activation tensor of shape [..., K].
+        weight_qdata: packed E2M1 weight tensor of shape [N, K // 2].
+        weight_scale: float8_e4m3fn block scale tensor (row-major or swizzled).
+        per_tensor_scale: optional scalar float32 per-tensor scale.
+        is_swizzled_scales: whether weight_scale uses cuBLAS 128x4 blocked layout.
+        bias: optional 1D bias tensor of shape [N].
+        out_dtype: output data type.
+    Returns:
+        output tensor of shape [..., N] in out_dtype.
+    """
+    return torch.ops.torchao.nvfp4_linear_cpu.default(
+        input,
+        weight_qdata,
+        weight_scale,
+        per_tensor_scale,
+        is_swizzled_scales,
+        bias,
+        out_dtype,
+    )
+
+
+@register_custom_op("torchao::nvfp4_linear_cpu")
+def _(
+    input: Tensor,
+    weight_qdata: Tensor,
+    weight_scale: Tensor,
+    per_tensor_scale: Optional[Tensor],
+    is_swizzled_scales: bool,
+    bias: Optional[Tensor],
+    out_dtype: torch.dtype,
+) -> Tensor:
+    assert weight_qdata.dim() == 2
+    N = weight_qdata.size(0)
+    return input.new_empty(*input.shape[:-1], N, dtype=out_dtype)
+
+
+def nvfp4_scaled_mm_cpu(
+    act_qdata: Tensor,
+    act_scale: Tensor,
+    weight_qdata: Tensor,
+    weight_scale: Tensor,
+    scale_result: Optional[Tensor],
+    act_swizzled: bool,
+    weight_swizzled: bool,
+    bias: Optional[Tensor],
+    out_dtype: torch.dtype,
+) -> Tensor:
+    """
+    Dynamic NVFP4 x NVFP4 scaled matrix multiplication operator on CPU.
+    Args:
+        act_qdata: packed E2M1 activation tensor of shape [M, K // 2].
+        act_scale: float8_e4m3fn block scale tensor for activations.
+        weight_qdata: packed E2M1 weight tensor of shape [N, K // 2].
+        weight_scale: float8_e4m3fn block scale tensor for weights.
+        scale_result: optional scalar float32 combined per-tensor scale.
+        act_swizzled: whether act_scale uses cuBLAS 128x4 blocked layout.
+        weight_swizzled: whether weight_scale uses cuBLAS 128x4 blocked layout.
+        bias: optional 1D bias tensor of shape [N].
+        out_dtype: output data type.
+    Returns:
+        output tensor of shape [M, N] in out_dtype.
+    """
+    return torch.ops.torchao.nvfp4_scaled_mm_cpu.default(
+        act_qdata,
+        act_scale,
+        weight_qdata,
+        weight_scale,
+        scale_result,
+        act_swizzled,
+        weight_swizzled,
+        bias,
+        out_dtype,
+    )
+
+
+@register_custom_op("torchao::nvfp4_scaled_mm_cpu")
+def _(
+    act_qdata: Tensor,
+    act_scale: Tensor,
+    weight_qdata: Tensor,
+    weight_scale: Tensor,
+    scale_result: Optional[Tensor],
+    act_swizzled: bool,
+    weight_swizzled: bool,
+    bias: Optional[Tensor],
+    out_dtype: torch.dtype,
+) -> Tensor:
+    assert act_qdata.dim() == 2 and weight_qdata.dim() == 2
+    return act_qdata.new_empty(act_qdata.size(0), weight_qdata.size(0), dtype=out_dtype)
