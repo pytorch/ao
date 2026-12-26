@@ -248,9 +248,9 @@ implements_torch_function = Int4PlainInt32Tensor.implements_torch_function
 @implements_torch_function(torch.nn.functional.linear)
 def _(func, types, args, kwargs):
     input_tensor, weight_tensor, bias = (
-        args[0],
-        args[1],
-        args[2] if len(args) > 2 else None,
+        args[0] if args else kwargs["input"],
+        args[1] if len(args) > 1 else kwargs["weight"],
+        args[2] if len(args) > 2 else kwargs.get("bias"),
     )
 
     if input_tensor.device.type == "xpu":

@@ -63,6 +63,28 @@ class Int4PlainInt32Tensor(TestCase):
             self.assertTrue(compute_error(original, quantized_and_compiled) > threshold)
 
     @parametrize("dtype", [torch.bfloat16, torch.half])
+    def test_linear_keyword_arguments(self, device, dtype):
+        linear = torch.nn.Linear(128, 256, device=device, dtype=dtype)
+        with torch.no_grad():
+            linear.bias.fill_(1)
+        quantize_(linear, get_config(group_size=64))
+        x = torch.randn(8, 128, device=device, dtype=dtype)
+        weight, bias = linear.weight, linear.bias
+        expected = linear(x)
+        without_bias = torch.nn.functional.linear(x, weight)
+        self.assertFalse(torch.equal(expected, without_bias))
+        self.assertEqual(torch.nn.functional.linear(x, weight, bias=bias), expected)
+        self.assertEqual(
+            torch.nn.functional.linear(x, weight=weight, bias=bias), expected
+        )
+        self.assertEqual(
+            torch.nn.functional.linear(input=x, weight=weight, bias=bias), expected
+        )
+        self.assertEqual(
+            torch.nn.functional.linear(input=x, weight=weight), without_bias
+        )
+
+    @parametrize("dtype", [torch.bfloat16, torch.half])
     def test_module_path(self, device, dtype):
         K, N, group_size = 128, 256, 128
         if "npu" in device:
