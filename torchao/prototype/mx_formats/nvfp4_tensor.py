@@ -298,6 +298,58 @@ def _assert_no_per_expert_scale(t):
         )
 
 
+def _has_nvfp4_cpu_op(op_name: str) -> bool:
+    return hasattr(
+        torch.ops.torchao, op_name
+    ) and torch._C._dispatch_has_kernel_for_dispatch_key(f"torchao::{op_name}", "CPU")
+
+
+def _can_use_nvfp4_linear_cpu(
+    input_tensor: torch.Tensor,
+    qdata_nk: torch.Tensor,
+    scale_nk: torch.Tensor,
+    weight_tensor: NVFP4Tensor,
+    bias: Optional[torch.Tensor],
+) -> bool:
+    if isinstance(input_tensor, NVFP4Tensor):
+        return False
+    if input_tensor.device.type != "cpu" or weight_tensor.device.type != "cpu":
+        return False
+    if not _has_nvfp4_cpu_op("nvfp4_linear_cpu"):
+        return False
+    if input_tensor.dim() < 1 or qdata_nk.dim() != 2:
+        return False
+    if weight_tensor.block_size != 16:
+        return False
+    if not (qdata_nk.is_contiguous() and scale_nk.is_contiguous()):
+        return False
+    K = qdata_nk.size(1) * 2
+    N = qdata_nk.size(0)
+    if K % 16 != 0 or input_tensor.size(-1) != K:
+        return False
+    if input_tensor.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+        return False
+    if input_tensor.dtype != weight_tensor.orig_dtype:
+        return False
+    if (
+        weight_tensor.per_tensor_scale is not None
+        and weight_tensor.per_tensor_scale.device.type != "cpu"
+    ):
+        return False
+    if bias is not None and (
+        bias.device.type != "cpu"
+        or bias.dtype != input_tensor.dtype
+        or bias.dim() != 1
+        or bias.size(0) != N
+    ):
+        return False
+    if torch.is_grad_enabled() and (
+        input_tensor.requires_grad or (bias is not None and bias.requires_grad)
+    ):
+        return False
+    return True
+
+
 # TODO(future PR): move this to AOBaseTensor (will require debugging/fixing CI)
 @implements([aten._to_copy.default])
 def nvfp4_to_copy(func, types, args, kwargs):
@@ -504,6 +556,58 @@ def _addmm_nvfp4_dispatch(
     M, K = a.shape[0], a.shape[1]
     N = b.shape[1]
 
+    # Merge double quant scales into 1 scale for Scale_In^D
+    # When per_tensor_scale is None for an operand, it's treated as 1.0
+    a_scale = a.per_tensor_scale
+    b_scale = b.per_tensor_scale
+    if a_scale is not None and b_scale is not None:
+        scale_result = a_scale * b_scale
+    elif a_scale is not None or b_scale is not None:
+        scale_result = a_scale if a_scale is not None else b_scale
+    else:
+        scale_result = None
+
+    if (
+        a.device.type == "cpu"
+        and b.device.type == "cpu"
+        and (bias is None or bias.device.type == "cpu")
+        and _has_nvfp4_cpu_op("nvfp4_scaled_mm_cpu")
+    ):
+        bias_1d = (
+            bias
+            if (
+                bias is not None
+                and bias.dim() == 1
+                and bias.size(0) == N
+                and bias.dtype in (torch.float32, torch.bfloat16, torch.float16)
+                and not (torch.is_grad_enabled() and bias.requires_grad)
+            )
+            else None
+        )
+        a_scale_arg = (
+            a.scale if a.is_swizzled_scales else a.scale.reshape(M, K // a.block_size)
+        )
+        b_scale_nk = b.scale.transpose(-2, -1)
+        b_scale_arg = (
+            b_scale_nk
+            if b.is_swizzled_scales
+            else b_scale_nk.reshape(N, K // b.block_size)
+        )
+        result = torch.ops.torchao.nvfp4_scaled_mm_cpu.default(
+            a.qdata,
+            a_scale_arg,
+            b.qdata.transpose(-2, -1),
+            b_scale_arg,
+            scale_result,
+            a.is_swizzled_scales,
+            b.is_swizzled_scales,
+            bias_1d,
+            a.orig_dtype,
+        )
+        if bias is not None and bias_1d is None:
+            result = result + bias.to(a.orig_dtype)
+        return result
+
     # Swizzle Dizzle
     if a.is_swizzled_scales:
         a_scale_blocked = a.scale  # Already swizzled
@@ -516,17 +620,6 @@ def _addmm_nvfp4_dispatch(
     else:
         b_scale = b.scale.t().view(N, K // b.block_size)
         b_scale_blocked = to_blocked(b_scale)
-
-    # Merge double quant scales into 1 scale for Scale_In^D
-    # When per_tensor_scale is None for an operand, it's treated as 1.0
-    a_scale = a.per_tensor_scale
-    b_scale = b.per_tensor_scale
-    if a_scale is not None and b_scale is not None:
-        scale_result = a_scale * b_scale
-    elif a_scale is not None or b_scale is not None:
-        scale_result = a_scale if a_scale is not None else b_scale
-    else:
-        scale_result = None
 
     # THIS IS A WORKAROUND FOR TWO ERRORS:
     #
@@ -592,6 +685,22 @@ def nvfp4_linear(func, types, args, kwargs):
 
     if weight_tensor.act_quant_kwargs is None:
         # weight_only quant
+        if _can_use_nvfp4_linear_cpu(
+            input_tensor,
+            weight_tensor.qdata,
+            weight_tensor.scale,
+            weight_tensor,
+            bias,
+        ):
+            return torch.ops.torchao.nvfp4_linear_cpu.default(
+                input_tensor,
+                weight_tensor.qdata,
+                weight_tensor.scale,
+                weight_tensor.per_tensor_scale,
+                weight_tensor.is_swizzled_scales,
+                bias,
+                input_tensor.dtype,
+            )
         weight_dequant = weight_tensor.dequantize(weight_tensor.orig_dtype)
         return torch.nn.functional.linear(input_tensor, weight_dequant, bias)
     else:
@@ -628,6 +737,23 @@ def nvfp4_mm(func, types, args, kwargs):
     _assert_no_per_expert_scale(weight_tensor)
 
     if weight_tensor.act_quant_kwargs is None:
+        if weight_tensor.dim() == 2 and weight_tensor.qdata.stride(
+            -2
+        ) < weight_tensor.qdata.stride(-1):
+            qdata_nk = weight_tensor.qdata.transpose(-2, -1)
+            scale_nk = weight_tensor.scale.transpose(-2, -1)
+            if _can_use_nvfp4_linear_cpu(
+                input_tensor, qdata_nk, scale_nk, weight_tensor, None
+            ):
+                return torch.ops.torchao.nvfp4_linear_cpu.default(
+                    input_tensor,
+                    qdata_nk,
+                    scale_nk,
+                    weight_tensor.per_tensor_scale,
+                    weight_tensor.is_swizzled_scales,
+                    None,
+                    input_tensor.dtype,
+                )
         weight_dequant = weight_tensor.dequantize(weight_tensor.orig_dtype)
         if isinstance(input_tensor, NVFP4Tensor):
             input_dequant = input_tensor.dequantize(input_tensor.orig_dtype)
@@ -681,6 +807,26 @@ def nvfp4_addmm(func, types, args, kwargs):
     _assert_no_per_expert_scale(weight_tensor)
 
     if weight_tensor.act_quant_kwargs is None:
+        if (
+            kwargs.get("beta", 1) == 1
+            and kwargs.get("alpha", 1) == 1
+            and weight_tensor.dim() == 2
+            and weight_tensor.qdata.stride(-2) < weight_tensor.qdata.stride(-1)
+        ):
+            qdata_nk = weight_tensor.qdata.transpose(-2, -1)
+            scale_nk = weight_tensor.scale.transpose(-2, -1)
+            if _can_use_nvfp4_linear_cpu(
+                input_tensor, qdata_nk, scale_nk, weight_tensor, bias
+            ):
+                return torch.ops.torchao.nvfp4_linear_cpu.default(
+                    input_tensor,
+                    qdata_nk,
+                    scale_nk,
+                    weight_tensor.per_tensor_scale,
+                    weight_tensor.is_swizzled_scales,
+                    bias,
+                    input_tensor.dtype,
+                )
         weight_dequant = weight_tensor.dequantize(weight_tensor.orig_dtype)
         if isinstance(input_tensor, NVFP4Tensor):
             input_dequant = input_tensor.dequantize(input_tensor.orig_dtype)
