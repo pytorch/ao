@@ -59,7 +59,9 @@ from torchao.testing._mxfp8_test_utils import (
 )
 from torchao.utils import (
     is_cuda_version_at_least,
+    is_MI300,
     is_MI350,
+    is_sm_at_least_89,
     is_sm_at_least_100,
 )
 
@@ -562,16 +564,19 @@ def test_triton_mxfp8_dim0_zeros(scaling_mode):
 
 @pytest.mark.skipif(not has_triton(), reason="unsupported without triton")
 @pytest.mark.skipif(
-    not is_sm_at_least_100() and not is_MI350(),
-    reason="mxfp8 requires CUDA capability 10.0 or greater or ROCm gfx950 or greater.",
+    not is_sm_at_least_89() and not is_MI300() and not is_MI350(),
+    reason="float8_e4m3fn requires CUDA capability 8.9 or greater or ROCm MI300/MI350.",
 )
-@pytest.mark.parametrize("M", (128, 256))
-@pytest.mark.parametrize("K", (128, 256))
+@pytest.mark.parametrize("M", (64, 128, 133, 256))
+@pytest.mark.parametrize("K", (64, 128, 256))
 @pytest.mark.parametrize("orig_dtype", (torch.float32, torch.bfloat16))
-def test_triton_mxfp8_dequant_dim0(M, K, orig_dtype):
-    x = torch.zeros(M, K, dtype=orig_dtype, device="cuda")
+@pytest.mark.parametrize("pass_uint8_scales", (False, True))
+def test_triton_mxfp8_dequant_dim0(M, K, orig_dtype, pass_uint8_scales):
+    torch.manual_seed(0)
+    x = torch.randn(M, K, dtype=orig_dtype, device="cuda") * 8.0
     block_size = 32
-    x_data, x_scales = triton_to_mxfp8_dim0_reference(x, block_size=32)
+    x_scales, x_data = to_mx(x, torch.float8_e4m3fn, block_size)
+    x_scales_e8m0 = x_scales.view(torch.float8_e8m0fnu)
     hp_ref = to_dtype(
         x_data,
         x_scales,
@@ -579,8 +584,77 @@ def test_triton_mxfp8_dequant_dim0(M, K, orig_dtype):
         block_size,
         orig_dtype,
     )
-    hp_t = triton_mxfp8_dequant_dim0(x_data, x_scales, orig_dtype, block_size)
+    scales_arg = x_scales if pass_uint8_scales else x_scales_e8m0
+    hp_t = triton_mxfp8_dequant_dim0(x_data, scales_arg, orig_dtype, block_size)
+    assert hp_t.is_contiguous()
     torch.testing.assert_close(hp_t, hp_ref, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not has_triton(), reason="unsupported without triton")
+@pytest.mark.skipif(
+    not is_sm_at_least_89() and not is_MI300() and not is_MI350(),
+    reason="float8_e4m3fn requires CUDA capability 8.9 or greater or ROCm MI300/MI350.",
+)
+@pytest.mark.parametrize("out_dtype", (torch.float32, torch.bfloat16))
+@pytest.mark.parametrize("scale_dtype", (torch.float8_e8m0fnu, torch.uint8))
+def test_triton_mxfp8_dequant_dim0_non_contiguous(out_dtype, scale_dtype):
+    torch.manual_seed(42)
+    M, K, block_size = 67, 128, 32
+    x = torch.randn(M, K, dtype=out_dtype, device="cuda") * 12.0
+    scales_raw, qdata = to_mx(x, torch.float8_e4m3fn, block_size)
+    scales = (
+        scales_raw.view(torch.float8_e8m0fnu)
+        if scale_dtype == torch.float8_e8m0fnu
+        else scales_raw.view(torch.uint8)
+    )
+    assert scales.dtype == scale_dtype
+    ref = triton_mxfp8_dequant_dim0(qdata, scales, out_dtype, block_size)
+
+    # 1. Column-major (transposed) 2D data and/or scales
+    qdata_col_major = qdata.t().contiguous().t()
+    scales_col_major = scales.t().contiguous().t()
+    assert not qdata_col_major.is_contiguous()
+    assert not scales_col_major.is_contiguous()
+    for d_in, s_in in (
+        (qdata_col_major, scales),
+        (qdata, scales_col_major),
+        (qdata_col_major, scales_col_major),
+    ):
+        out = triton_mxfp8_dequant_dim0(d_in, s_in, out_dtype, block_size)
+        assert out.is_contiguous()
+        torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+    # 2. Padded parent slice with pitch > K and strided rows
+    parent_data = torch.full(
+        (M * 2, K * 2), 100.0, device="cuda", dtype=torch.float8_e4m3fn
+    )
+    parent_data[::2, :K] = qdata
+    parent_scales = torch.full(
+        (M * 2, (K // block_size) * 2), 200, device="cuda", dtype=torch.uint8
+    )
+    if scale_dtype == torch.float8_e8m0fnu:
+        parent_scales = parent_scales.view(torch.float8_e8m0fnu)
+    parent_scales[::2, : K // block_size] = scales
+    out_sliced = triton_mxfp8_dequant_dim0(
+        parent_data[::2, :K],
+        parent_scales[::2, : K // block_size],
+        out_dtype,
+        block_size,
+    )
+    assert out_sliced.is_contiguous()
+    torch.testing.assert_close(out_sliced, ref, rtol=0, atol=0)
+
+    # 3. 3D non-contiguous input and torch.compile fullgraph
+    qdata_3d = qdata[:64].view(2, 32, K).transpose(0, 1)
+    scales_3d = scales[:64].view(2, 32, K // block_size).transpose(0, 1)
+    compiled_fn = torch.compile(triton_mxfp8_dequant_dim0, fullgraph=True)
+    out_3d = compiled_fn(qdata_3d, scales_3d, out_dtype, block_size)
+    ref_3d = triton_mxfp8_dequant_dim0(
+        qdata_3d.contiguous(), scales_3d.contiguous(), out_dtype, block_size
+    )
+    assert out_3d.shape == (32, 2, K)
+    assert out_3d.is_contiguous()
+    torch.testing.assert_close(out_3d, ref_3d, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
