@@ -69,9 +69,9 @@ def qkv_phase1_kernel(
     Grid: (B, H, num_chunks)
     Each block processes chunk_size * D elements.
     """
-    pid_b = tl.program_id(axis=0)
-    pid_h = tl.program_id(axis=1)
-    pid_chunk = tl.program_id(axis=2)
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_h = tl.program_id(axis=1).to(tl.int64)
+    pid_chunk = tl.program_id(axis=2).to(tl.int64)
 
     # Compute the S range for this chunk
     s_start = pid_chunk * chunk_size
@@ -92,7 +92,7 @@ def qkv_phase1_kernel(
 
         # Convert linear offset within chunk to (s, d) coordinates
         local_s = offs // D
-        d_idx = offs % D
+        d_idx = (offs % D).to(tl.int64)
         s_idx = s_start + local_s
         ptr_offset = s_idx * stride_s + d_idx * stride_d
 
@@ -111,7 +111,7 @@ def qkv_phase1_kernel(
         v_max = tl.maximum(v_max, tl.max(tl.abs(v)))
 
     # Store partial maxes: layout is (B * H * num_chunks, 3)
-    chunk_idx = pid_b * (H * num_chunks) + pid_h * num_chunks + pid_chunk
+    chunk_idx = pid_b * H * num_chunks + pid_h * num_chunks + pid_chunk
     tl.store(partial_max_ptr + chunk_idx * 3 + 0, q_max)
     tl.store(partial_max_ptr + chunk_idx * 3 + 1, k_max)
     tl.store(partial_max_ptr + chunk_idx * 3 + 2, v_max)
@@ -133,8 +133,8 @@ def qkv_reduce_kernel(
     Reduces partial maxes and computes scales in a single kernel.
     Grid: (B, H)
     """
-    pid_b = tl.program_id(axis=0)
-    pid_h = tl.program_id(axis=1)
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_h = tl.program_id(axis=1).to(tl.int64)
 
     # Reduce across chunks for this (batch, head)
     q_max = 0.0
@@ -197,9 +197,9 @@ def qkv_phase2_kernel(
     Phase 2: Quantize using precomputed scales.
     Grid: (B, H, num_chunks)
     """
-    pid_b = tl.program_id(axis=0)
-    pid_h = tl.program_id(axis=1)
-    pid_chunk = tl.program_id(axis=2)
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_h = tl.program_id(axis=1).to(tl.int64)
+    pid_chunk = tl.program_id(axis=2).to(tl.int64)
 
     # Load scales for this head
     scale_idx = pid_b * H + pid_h
@@ -222,7 +222,7 @@ def qkv_phase2_kernel(
 
         # Convert linear offset within chunk to (s, d) coordinates
         local_s = offs // D
-        d_idx = offs % D
+        d_idx = (offs % D).to(tl.int64)
         s_idx = s_start + local_s
         ptr_offset = s_idx * stride_s + d_idx * stride_d
 
@@ -375,9 +375,9 @@ def q_phase1_kernel(
     Phase 1: Compute partial max for a single tensor.
     Grid: (B, H, num_chunks)
     """
-    pid_b = tl.program_id(axis=0)
-    pid_h = tl.program_id(axis=1)
-    pid_chunk = tl.program_id(axis=2)
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_h = tl.program_id(axis=1).to(tl.int64)
+    pid_chunk = tl.program_id(axis=2).to(tl.int64)
 
     s_start = pid_chunk * chunk_size
     s_end = tl.minimum(s_start + chunk_size, S)
@@ -392,7 +392,7 @@ def q_phase1_kernel(
         mask = offs < chunk_elements
 
         local_s = offs // D
-        d_idx = offs % D
+        d_idx = (offs % D).to(tl.int64)
         s_idx = s_start + local_s
         ptr_offset = s_idx * stride_s + d_idx * stride_d
 
@@ -401,7 +401,7 @@ def q_phase1_kernel(
         )
         x_max = tl.maximum(x_max, tl.max(tl.abs(x)))
 
-    chunk_idx = pid_b * (H * num_chunks) + pid_h * num_chunks + pid_chunk
+    chunk_idx = pid_b * H * num_chunks + pid_h * num_chunks + pid_chunk
     tl.store(partial_max_ptr + chunk_idx, x_max)
 
 
@@ -417,8 +417,8 @@ def q_reduce_kernel(
     Reduce partial maxes and compute scale for a single tensor.
     Grid: (B, H)
     """
-    pid_b = tl.program_id(axis=0)
-    pid_h = tl.program_id(axis=1)
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_h = tl.program_id(axis=1).to(tl.int64)
 
     x_max = 0.0
     base_idx = (pid_b * H + pid_h) * num_chunks
@@ -461,9 +461,9 @@ def q_phase2_kernel(
     Phase 2: Quantize a single tensor using precomputed scale.
     Grid: (B, H, num_chunks)
     """
-    pid_b = tl.program_id(axis=0)
-    pid_h = tl.program_id(axis=1)
-    pid_chunk = tl.program_id(axis=2)
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_h = tl.program_id(axis=1).to(tl.int64)
+    pid_chunk = tl.program_id(axis=2).to(tl.int64)
 
     scale_idx = pid_b * H + pid_h
     scale = tl.load(scale_ptr + scale_idx)
@@ -479,7 +479,7 @@ def q_phase2_kernel(
         mask = offs < chunk_elements
 
         local_s = offs // D
-        d_idx = offs % D
+        d_idx = (offs % D).to(tl.int64)
         s_idx = s_start + local_s
         ptr_offset = s_idx * stride_s + d_idx * stride_d
 
@@ -593,9 +593,9 @@ def kv_phase1_kernel(
     Phase 1: Compute partial max for K and V tensors.
     Grid: (B, H, num_chunks)
     """
-    pid_b = tl.program_id(axis=0)
-    pid_h = tl.program_id(axis=1)
-    pid_chunk = tl.program_id(axis=2)
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_h = tl.program_id(axis=1).to(tl.int64)
+    pid_chunk = tl.program_id(axis=2).to(tl.int64)
 
     s_start = pid_chunk * chunk_size
     s_end = tl.minimum(s_start + chunk_size, S)
@@ -611,7 +611,7 @@ def kv_phase1_kernel(
         mask = offs < chunk_elements
 
         local_s = offs // D
-        d_idx = offs % D
+        d_idx = (offs % D).to(tl.int64)
         s_idx = s_start + local_s
         ptr_offset = s_idx * stride_s + d_idx * stride_d
 
@@ -625,7 +625,7 @@ def kv_phase1_kernel(
         k_max = tl.maximum(k_max, tl.max(tl.abs(k)))
         v_max = tl.maximum(v_max, tl.max(tl.abs(v)))
 
-    chunk_idx = pid_b * (H * num_chunks) + pid_h * num_chunks + pid_chunk
+    chunk_idx = pid_b * H * num_chunks + pid_h * num_chunks + pid_chunk
     tl.store(partial_max_ptr + chunk_idx * 2 + 0, k_max)
     tl.store(partial_max_ptr + chunk_idx * 2 + 1, v_max)
 
@@ -644,8 +644,8 @@ def kv_reduce_kernel(
     Reduce partial maxes and compute scales for K and V.
     Grid: (B, H)
     """
-    pid_b = tl.program_id(axis=0)
-    pid_h = tl.program_id(axis=1)
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_h = tl.program_id(axis=1).to(tl.int64)
 
     k_max = 0.0
     v_max = 0.0
@@ -698,9 +698,9 @@ def kv_phase2_kernel(
     Phase 2: Quantize K and V using precomputed scales.
     Grid: (B, H, num_chunks)
     """
-    pid_b = tl.program_id(axis=0)
-    pid_h = tl.program_id(axis=1)
-    pid_chunk = tl.program_id(axis=2)
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_h = tl.program_id(axis=1).to(tl.int64)
+    pid_chunk = tl.program_id(axis=2).to(tl.int64)
 
     scale_idx = pid_b * H + pid_h
     k_scale = tl.load(k_scale_ptr + scale_idx)
@@ -717,7 +717,7 @@ def kv_phase2_kernel(
         mask = offs < chunk_elements
 
         local_s = offs // D
-        d_idx = offs % D
+        d_idx = (offs % D).to(tl.int64)
         s_idx = s_start + local_s
         ptr_offset = s_idx * stride_s + d_idx * stride_d
 
