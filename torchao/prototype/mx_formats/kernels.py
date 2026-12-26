@@ -203,11 +203,22 @@ if has_triton_package():
             torch.bfloat16,
             torch.float32,
         ), "out_dtype must be bf16 or fp32"
+        assert e8m0_scales.dtype in (
+            torch.float8_e8m0fnu,
+            torch.uint8,
+        ), f"e8m0_scales must be float8_e8m0fnu or uint8, got {e8m0_scales.dtype}"
 
-        # Input shape must be 2D.
         orig_shape = e4m3_data.shape
         e4m3_data = e4m3_data.reshape(-1, orig_shape[-1])
-        out_buffer = torch.empty_like(e4m3_data, dtype=out_dtype)
+        e8m0_scales_u8 = e8m0_scales.reshape(-1, e8m0_scales.shape[-1]).view(
+            torch.uint8
+        )
+        out_buffer = torch.empty(
+            e4m3_data.shape, dtype=out_dtype, device=e4m3_data.device
+        )
+        if e4m3_data.numel() == 0:
+            return out_buffer.reshape(orig_shape)
+
         out_dtype_tl = tl.bfloat16 if out_dtype == torch.bfloat16 else tl.float32
 
         grid = lambda META: (
@@ -216,12 +227,16 @@ if has_triton_package():
         )
         wrap_triton(_dequant_mxfp8_kernel)[grid](
             e4m3_data,
-            e8m0_scales.to(torch.uint8),
+            e8m0_scales_u8,
             out_buffer,
             e4m3_data.size(0),
             e4m3_data.size(1),
-            e8m0_scales.size(0),
-            e8m0_scales.size(1),
+            e8m0_scales_u8.size(0),
+            e8m0_scales_u8.size(1),
+            e4m3_data.stride(0),
+            e4m3_data.stride(1),
+            e8m0_scales_u8.stride(0),
+            e8m0_scales_u8.stride(1),
             out_dtype=out_dtype_tl,
             SCALE_BLOCK_SIZE=scale_block_size,
         )
@@ -263,6 +278,10 @@ if has_triton_package():
         input_num_cols,
         scale_num_rows,
         scale_num_cols,
+        input_row_stride,
+        input_col_stride,
+        scale_row_stride,
+        scale_col_stride,
         out_dtype: tl.constexpr,
         SCALE_BLOCK_SIZE: tl.constexpr,
         ROW_TILE_SIZE: tl.constexpr,
@@ -273,23 +292,31 @@ if has_triton_package():
         SCALE_BLOCKS_PER_COL_TILE: tl.constexpr = COL_TILE_SIZE // SCALE_BLOCK_SIZE
 
         # Load block of e4m3 data
-        row_offs = pid_row * ROW_TILE_SIZE + tl.arange(0, ROW_TILE_SIZE)
-        col_offs = pid_col * COL_TILE_SIZE + tl.arange(0, COL_TILE_SIZE)
-        block_offs = row_offs[:, None] * input_num_cols + col_offs[None, :]
+        row_offs = (pid_row * ROW_TILE_SIZE + tl.arange(0, ROW_TILE_SIZE)).to(tl.int64)
+        col_offs = (pid_col * COL_TILE_SIZE + tl.arange(0, COL_TILE_SIZE)).to(tl.int64)
+        data_offs = (
+            row_offs[:, None] * input_row_stride + col_offs[None, :] * input_col_stride
+        )
         mask = (row_offs[:, None] < input_num_rows) & (
             col_offs[None, :] < input_num_cols
         )
-        e4m3_data_block = tl.load(e4m3_data + block_offs, mask=mask)
+        e4m3_data_block = tl.load(e4m3_data + data_offs, mask=mask, other=0.0)
 
         # Load block of e8m0 scales
-        scale_col_offs = pid_col * SCALE_BLOCKS_PER_COL_TILE + tl.arange(
-            0, SCALE_BLOCKS_PER_COL_TILE
+        scale_col_offs = (
+            pid_col * SCALE_BLOCKS_PER_COL_TILE
+            + tl.arange(0, SCALE_BLOCKS_PER_COL_TILE)
+        ).to(tl.int64)
+        scale_block_offs = (
+            row_offs[:, None] * scale_row_stride
+            + scale_col_offs[None, :] * scale_col_stride
         )
-        scale_block_offs = row_offs[:, None] * scale_num_cols + scale_col_offs[None, :]
         scale_mask = (row_offs[:, None] < scale_num_rows) & (
             scale_col_offs[None, :] < scale_num_cols
         )
-        e8m0_scale_block = tl.load(e8m0_scales + scale_block_offs, mask=scale_mask)
+        e8m0_scale_block = tl.load(
+            e8m0_scales + scale_block_offs, mask=scale_mask, other=0
+        )
 
         # Dequantize and return output
         e4m3_data_block_r = e4m3_data_block.reshape(
@@ -301,10 +328,11 @@ if has_triton_package():
         fp32_scale = _e8m0_to_fp32(e8m0_scale_block_r)
         data_hp = e4m3_data_block_r.to(tl.float32) * fp32_scale
 
-        # Write to output buffer
+        # Write to contiguous output buffer
         out_buffer_block = data_hp.to(out_dtype)
         out_buffer_block = out_buffer_block.reshape(ROW_TILE_SIZE, COL_TILE_SIZE)
-        tl.store(out_buffer + block_offs, out_buffer_block, mask=mask)
+        out_offs = row_offs[:, None] * input_num_cols + col_offs[None, :]
+        tl.store(out_buffer + out_offs, out_buffer_block, mask=mask)
 
     @triton.jit
     def _e8m0_to_fp32(scale_e8m0):
