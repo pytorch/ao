@@ -76,7 +76,7 @@ def _to_fp8_row_major(
     BLOCK_SIZE: tl.constexpr,
     EPS: tl.constexpr,
 ):
-    block_id = tl.program_id(axis=0)
+    block_id = tl.program_id(axis=0).to(tl.int64)
 
     # load scaling factor
     scale = tl.load(scale_ptr).to(tl.float32)
@@ -119,8 +119,8 @@ def _to_fp8_row_major_t(
     BLOCK_SIZE_COLS: tl.constexpr,
     EPS: tl.constexpr,
 ):
-    block_row_id = tl.program_id(axis=0)
-    block_col_id = tl.program_id(axis=1)
+    block_row_id = tl.program_id(axis=0).to(tl.int64)
+    block_col_id = tl.program_id(axis=1).to(tl.int64)
 
     # load scaling factor
     scale = tl.load(scale_ptr).to(tl.float32)
@@ -176,8 +176,8 @@ def _to_fp8_col_major(
     BLOCK_SIZE_COLS: tl.constexpr,
     EPS: tl.constexpr,
 ):
-    block_row_id = tl.program_id(axis=0)
-    block_col_id = tl.program_id(axis=1)
+    block_row_id = tl.program_id(axis=0).to(tl.int64)
+    block_col_id = tl.program_id(axis=1).to(tl.int64)
 
     # load scaling factor
     scale = tl.load(scale_ptr).to(tl.float32)
@@ -224,8 +224,8 @@ def to_fp8_col_major_t(
     BLOCK_SIZE_COLS: tl.constexpr,
     EPS: tl.constexpr,
 ):
-    block_row_id = tl.program_id(axis=0)
-    block_col_id = tl.program_id(axis=1)
+    block_row_id = tl.program_id(axis=0).to(tl.int64)
+    block_col_id = tl.program_id(axis=1).to(tl.int64)
 
     # load scaling factor
     scale = tl.load(scale_ptr).to(tl.float32)
@@ -281,8 +281,8 @@ def _to_fp8_row_and_col_major(
     BLOCK_SIZE_COLS: tl.constexpr,
     EPS: tl.constexpr,
 ):
-    block_row_id = tl.program_id(axis=0)
-    block_col_id = tl.program_id(axis=1)
+    block_row_id = tl.program_id(axis=0).to(tl.int64)
+    block_col_id = tl.program_id(axis=1).to(tl.int64)
 
     # load scaling factor
     scale = tl.load(scale_ptr).to(tl.float32)
@@ -341,8 +341,8 @@ def _to_fp8_row_major_t_and_non_t(
     1) fp8 row major tensor (transposed)
     2) fp8 row major tensor
     """
-    block_row_id = tl.program_id(axis=0)
-    block_col_id = tl.program_id(axis=1)
+    block_row_id = tl.program_id(axis=0).to(tl.int64)
+    block_col_id = tl.program_id(axis=1).to(tl.int64)
 
     # load scaling factor
     scale = tl.load(scale_ptr).to(tl.float32)
@@ -415,8 +415,8 @@ def _to_fp8_col_major_t_and_non_t(
     2) fp8 col major tensor
     """
     # col major tranposed
-    block_row_id = tl.program_id(axis=0)
-    block_col_id = tl.program_id(axis=1)
+    block_row_id = tl.program_id(axis=0).to(tl.int64)
+    block_col_id = tl.program_id(axis=1).to(tl.int64)
 
     # load scaling factor
     scale = tl.load(scale_ptr).to(tl.float32)
@@ -467,7 +467,7 @@ def _amax_atomic(
     EPS: tl.constexpr,
 ):
     # compute local amax for each block
-    block_id = tl.program_id(axis=0)
+    block_id = tl.program_id(axis=0).to(tl.int64)
     block_start = block_id * BLOCK_SIZE
     block_offs = block_start + tl.arange(0, BLOCK_SIZE)
     block_mask = block_offs < num_elements
@@ -510,7 +510,7 @@ def _amax_reduction(
     EPS: tl.constexpr,
 ):
     # compute local amax for each block
-    block_id = tl.program_id(axis=0)
+    block_id = tl.program_id(axis=0).to(tl.int64)
     block_start = block_id * BLOCK_SIZE
     block_offs = block_start + tl.arange(0, BLOCK_SIZE)
     block_mask = block_offs < num_elements
@@ -530,7 +530,7 @@ def _scale_reduction(
 ):
     # calculate global amax across all blocks
     global_amax = tl.zeros([1], dtype=tl.float64)
-    num_blocks = tl.cdiv(num_elements, BLOCK_SIZE)
+    num_blocks = tl.cdiv(num_elements.to(tl.int64), BLOCK_SIZE)
     for i in range(num_blocks):
         block_max = tl.load(block_amaxes_ptr + i)
         global_amax = tl.maximum(global_amax, block_max)

@@ -10,7 +10,9 @@ from torchao.float8.float8_scaling_utils import hp_tensor_to_float8_dynamic
 from torchao.float8.float8_training_tensor import LinearMMConfig
 from torchao.float8.float8_utils import is_row_major
 from torchao.prototype.float8nocompile.kernels.fp8_dynamic_tensorwise import (
+    FP8_DTYPE_MAP,
     KernelAlgorithm,
+    _hp_tensor_to_scale,
     hp_to_fp8_col_major,
     hp_to_fp8_col_major_t,
     hp_to_fp8_col_major_t_and_non_t,
@@ -491,3 +493,17 @@ def test_fp8_hp_to_fp8_col_major_t_and_non_t(
             torch.float8_e4m3fn,
             LinearMMConfig(),
         )
+
+
+def test_hp_tensor_to_scale_more_than_int32_elements():
+    assert torch.cuda.is_available()
+    num_elements = 2**31 + 1024
+    torch.cuda.empty_cache()
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < num_elements * 2 + 512 * 1024**2:
+        pytest.skip("not enough free CUDA memory for >2**31 element test")
+    x = torch.ones((num_elements,), dtype=torch.bfloat16, device="cuda")
+    fp8_max = torch.finfo(torch.float8_e4m3fn).max
+    for algo in (KernelAlgorithm.REDUCTION, KernelAlgorithm.ATOMIC_MAX):
+        scale = _hp_tensor_to_scale(x, FP8_DTYPE_MAP[torch.bfloat16], fp8_max, algo)
+        assert scale.item() == fp8_max
