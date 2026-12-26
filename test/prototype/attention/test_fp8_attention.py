@@ -445,5 +445,38 @@ class TestHadamardAccuracy(TestCase):
             )
 
 
+class TestFP8QuantizeInt64Offsets(TestCase):
+    """Regression test for int32 pointer-offset overflow at >= 2**31 (#5217)."""
+
+    @unittest.skipUnless(torch.cuda.is_available(), "Requires CUDA")
+    def test_phase1_int64_offset(self):
+        torch.cuda.empty_cache()
+        free_bytes, _ = torch.cuda.mem_get_info()
+        if free_bytes < 5 * 1024**3:
+            self.skipTest(f"Need >= 5 GiB free VRAM, got {free_bytes / 1024**3:.2f}")
+
+        from torchao.prototype.attention.quantization.triton_qkv_quantization import (
+            single_phase1_kernel,
+        )
+        from torchao.prototype.attention.quantization.triton_rope_qkv_quantization import (
+            v_phase1_kernel,
+        )
+
+        # (B - 1) * H * S * D == 2**31 overflows signed int32 pid_b * stride_b.
+        B, H, S, D, num_chunks = 17, 8, 131072, 128, 1024
+        x = torch.ones((B, H, S, D), dtype=torch.bfloat16, device="cuda")
+        x[-1] = 2.0
+        out = torch.empty((B, H, num_chunks), dtype=torch.float32, device="cuda")
+        for kernel, inp in (
+            (single_phase1_kernel, x),
+            (v_phase1_kernel, x.view(B, S, H, D)),
+        ):
+            out.zero_()
+            kernel[(B, H, num_chunks)](
+                inp, out, *inp.stride(), S, D, H, S // num_chunks, num_chunks
+            )
+            self.assertTrue(out[0].eq(1.0).all() and out[-1].eq(2.0).all())
+
+
 if __name__ == "__main__":
     run_tests()

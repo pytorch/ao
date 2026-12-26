@@ -58,8 +58,9 @@ def single_phase1_kernel(
 
     Uses linearized iteration over chunk_size * D elements.
     """
-    pid_b = tl.program_id(axis=0)
-    pid_h = tl.program_id(axis=1)
+    # int64: pid * stride offsets can exceed int32 for large tensors
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_h = tl.program_id(axis=1).to(tl.int64)
     pid_chunk = tl.program_id(axis=2)
 
     # Compute the S range for this chunk
@@ -81,7 +82,7 @@ def single_phase1_kernel(
         # Convert linear offset to (s, d) coordinates
         local_s = offs // D
         d_idx = offs % D
-        s_idx = s_start + local_s
+        s_idx = s_start.to(tl.int64) + local_s
 
         # Input offset [B, H, S, D]
         ptr_offset = s_idx * stride_s + d_idx * stride_d
@@ -109,8 +110,9 @@ def single_reduce_kernel(
 
     Grid: (B, H)
     """
-    pid_b = tl.program_id(axis=0)
-    pid_h = tl.program_id(axis=1)
+    # int64: pid * stride offsets can exceed int32 for large tensors
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_h = tl.program_id(axis=1).to(tl.int64)
 
     # Reduce across chunks for this (batch, head)
     x_max = 0.0
@@ -147,8 +149,9 @@ def group_reduce_kernel(
 
     Grid: (B, H_kv)
     """
-    pid_b = tl.program_id(axis=0)
-    pid_hkv = tl.program_id(axis=1)
+    # int64: pid * stride offsets can exceed int32 for large tensors
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_hkv = tl.program_id(axis=1).to(tl.int64)
 
     x_max = 0.0
 
@@ -206,8 +209,9 @@ def single_phase2_kernel(
 
     Grid: (B, H, num_chunks)
     """
-    pid_b = tl.program_id(axis=0)
-    pid_h = tl.program_id(axis=1)
+    # int64: pid * stride offsets can exceed int32 for large tensors
+    pid_b = tl.program_id(axis=0).to(tl.int64)
+    pid_h = tl.program_id(axis=1).to(tl.int64)
     pid_chunk = tl.program_id(axis=2)
 
     # Load scale for this head (or head group for GQA)
@@ -229,7 +233,7 @@ def single_phase2_kernel(
         # Convert linear offset to (s, d) coordinates
         local_s = offs // D
         d_idx = offs % D
-        s_idx = s_start + local_s
+        s_idx = s_start.to(tl.int64) + local_s
 
         ptr_offset = base_offset + s_idx * stride_s + d_idx * stride_d
 
