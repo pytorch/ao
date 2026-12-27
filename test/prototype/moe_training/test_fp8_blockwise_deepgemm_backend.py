@@ -24,7 +24,7 @@ from torchao.prototype.blockwise_fp8_training.deepgemm_metadata import (
 )
 from torchao.quantization.quantize_.common import KernelPreference
 from torchao.quantization.utils import compute_error
-from torchao.utils import is_sm_at_least_90
+from torchao.utils import is_sm_at_least_89, is_sm_at_least_90
 
 
 @pytest.fixture(autouse=True)
@@ -350,6 +350,45 @@ def test_grouped_weight_quant_supports_compile_fullgraph(
     assert scale.shape == expected_scale_shape
     assert scale.dtype == torch.float32
     assert compiled_frame_counter.frame_count == 1
+
+
+@pytest.mark.skipif(not is_sm_at_least_89(), reason="FP8 quantization requires SM89+")
+@pytest.mark.parametrize("quantizer_name", ["forward", "dgrad"])
+def test_grouped_weight_quant_large_offsets(quantizer_name):
+    from torchao.prototype.blockwise_fp8_training.grouped_weight_quant import (
+        triton_fp8_blockwise_weight_quant_grouped_dgrad_rhs,
+        triton_fp8_blockwise_weight_quant_grouped_forward_rhs,
+    )
+
+    torch.cuda.empty_cache()
+    if torch.cuda.mem_get_info()[0] < 8 * 1024**3:
+        pytest.skip("Large grouped weights require 8 GiB of free CUDA memory")
+
+    # Expert 64 starts at element 2**31 in both the input and the FP8 output.
+    E, K, N = 65, 8192, 4096
+    weight = torch.ones((E, N, K), dtype=torch.bfloat16, device="cuda")
+    weight[64].fill_(-2.0)
+    weight_t = weight.transpose(-2, -1)
+    if quantizer_name == "forward":
+        q, scale = triton_fp8_blockwise_weight_quant_grouped_forward_rhs(weight_t)
+        rows, cols = N, K
+    else:
+        q, scale = triton_fp8_blockwise_weight_quant_grouped_dgrad_rhs(weight_t)
+        rows, cols = K, N
+
+    assert q.shape == (E, rows, cols)
+    assert q.dtype == e4m3_dtype
+    assert scale.shape == (E, rows // 128, cols // 128)
+    assert scale.dtype == torch.float32
+    fp8_max = torch.finfo(e4m3_dtype).max
+    for expert, expected_q, amax in ((63, fp8_max, 1.0), (64, -fp8_max, 2.0)):
+        assert torch.all(q[expert].float() == expected_q)
+        torch.testing.assert_close(
+            scale[expert],
+            torch.full_like(scale[expert], amax / fp8_max),
+            rtol=0,
+            atol=0,
+        )
 
 
 def test_deepgemm_k_grouped_activation_quant_fake_contract_tracks_valid_tokens():

@@ -35,8 +35,8 @@ def triton_fp8_blockwise_weight_quant_grouped_forward_rhs_kernel(
     EPS: tl.constexpr,
     FP8_MAX: tl.constexpr,
 ):
-    pid_en_block = tl.program_id(axis=0)
-    pid_k_block = tl.program_id(axis=1)
+    pid_en_block = tl.program_id(axis=0).to(tl.int64)
+    pid_k_block = tl.program_id(axis=1).to(tl.int64)
 
     n_blocks = N // BLOCK_SIZE
     expert_idx = pid_en_block // n_blocks
@@ -82,8 +82,8 @@ def triton_fp8_blockwise_weight_quant_grouped_dgrad_rhs_kernel(
     EPS: tl.constexpr,
     FP8_MAX: tl.constexpr,
 ):
-    pid_en_block = tl.program_id(axis=0)
-    pid_k_block = tl.program_id(axis=1)
+    pid_en_block = tl.program_id(axis=0).to(tl.int64)
+    pid_k_block = tl.program_id(axis=1).to(tl.int64)
 
     n_blocks = N // BLOCK_SIZE
     k_blocks = K // BLOCK_SIZE
