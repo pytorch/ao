@@ -1400,6 +1400,12 @@ def _adjust_scale_dtype_in_intx_unpacked_tensor(
     """
     assert isinstance(intx_unpacked_tensor, IntxUnpackedToInt8Tensor)
     intx_unpacked_tensor.scale = intx_unpacked_tensor.scale.to(scale_dtype)
+    if scale_dtype == torch.float16:
+        # The cast can round a positive FP32/BF16 scale down to zero.
+        finfo = torch.finfo(scale_dtype)
+        intx_unpacked_tensor.scale = intx_unpacked_tensor.scale.clamp_min(
+            finfo.smallest_normal * finfo.eps
+        )
     qmin, qmax = _DTYPE_TO_QVALUE_BOUNDS[intx_unpacked_tensor.target_dtype]
     intx_unpacked_tensor.qdata = quantize_affine(
         hp_tensor,
