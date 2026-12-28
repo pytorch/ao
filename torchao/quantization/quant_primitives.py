@@ -1448,6 +1448,18 @@ def _choose_qparams_affine_dont_preserve_zero(
     )
 
 
+def _get_affine_scale_eps(
+    input_dtype: torch.dtype, scale_dtype: torch.dtype, eps: Optional[float]
+) -> float:
+    if eps is None:
+        eps = torch.finfo(input_dtype).smallest_normal
+    if scale_dtype == torch.float16:
+        # A smaller floor can round the stored scale down to zero.
+        finfo = torch.finfo(scale_dtype)
+        eps = max(eps, finfo.smallest_normal * finfo.eps)
+    return eps
+
+
 # TODO: lower this op to custom op library
 def choose_qparams_affine_with_min_max(
     min_val: torch.Tensor,
@@ -1487,8 +1499,7 @@ def choose_qparams_affine_with_min_max(
 
     if scale_dtype is None:
         scale_dtype = min_val.dtype
-    if eps is None:
-        eps = torch.finfo(min_val.dtype).smallest_normal
+    eps = _get_affine_scale_eps(min_val.dtype, scale_dtype, eps)
 
     min_val_neg = torch.min(min_val, torch.zeros_like(min_val))
     max_val_pos = torch.max(max_val, torch.zeros_like(max_val))
@@ -1563,12 +1574,7 @@ def _choose_qparams_affine(
 
     if scale_dtype is None:
         scale_dtype = input.dtype
-    if eps is None:
-        eps = torch.finfo(input.dtype).smallest_normal
-        if scale_dtype == torch.float16:
-            # Keep representable subnormal scales instead of rounding to zero.
-            finfo = torch.finfo(scale_dtype)
-            eps = max(eps, finfo.smallest_normal * finfo.eps)
+    eps = _get_affine_scale_eps(input.dtype, scale_dtype, eps)
 
     assert len(block_size) == input.dim(), (
         f"Got input dim:{input.dim()}, block_size: {block_size}"

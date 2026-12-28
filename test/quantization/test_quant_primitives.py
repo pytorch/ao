@@ -23,6 +23,7 @@ from torchao.quantization.quant_primitives import (
     _maybe_expand_scale_to_tensor_shape,
     _quantize_affine_float8,
     choose_qparams_affine,
+    choose_qparams_affine_with_min_max,
     dequantize_affine,
     quantize_affine,
 )
@@ -541,26 +542,35 @@ class TestQuantPrimitives(unittest.TestCase):
 
     def test_choose_qparams_affine_fp16_scale_floor(self):
         input = torch.tensor([[0.0, 0.0], [-(2**-30), 2**-30], [-(2**-13), 2**-13]])
-        scale, _ = choose_qparams_affine(
-            input,
-            MappingType.SYMMETRIC,
-            (1, 2),
-            torch.int8,
-            scale_dtype=torch.float16,
-        )
-        self.assertTrue((scale > 0).all())
-        self.assertEqual(scale[0].item(), 2**-24)
-        self.assertEqual(scale[1].item(), 2**-24)
-        self.assertEqual(scale[2].item(), 2**-20)
-        explicit_scale, _ = choose_qparams_affine(
-            input,
-            MappingType.SYMMETRIC,
-            (1, 2),
-            torch.int8,
-            scale_dtype=torch.float16,
-            eps=2**-12,
-        )
-        torch.testing.assert_close(explicit_scale, torch.full_like(scale, 2**-12))
+        min_val, max_val = input.amin(dim=1), input.amax(dim=1)
+        for mapping in (MappingType.SYMMETRIC, MappingType.ASYMMETRIC):
+            for from_minmax in (False, True):
+                for eps in (None, 1e-12, 2**-12):
+                    with self.subTest(
+                        mapping=mapping, from_minmax=from_minmax, eps=eps
+                    ):
+                        kwargs = dict(scale_dtype=torch.float16, eps=eps)
+                        if from_minmax:
+                            scale, zp = choose_qparams_affine_with_min_max(
+                                min_val, max_val, mapping, [], torch.int8, **kwargs
+                            )
+                        else:
+                            scale, zp = choose_qparams_affine(
+                                input, mapping, (1, 2), torch.int8, **kwargs
+                            )
+                        expected = (
+                            torch.full_like(scale, 2**-12)
+                            if eps == 2**-12
+                            else torch.tensor(
+                                [2**-24, 2**-24, 2**-20], dtype=scale.dtype
+                            )
+                        )
+                        torch.testing.assert_close(scale, expected, rtol=0, atol=0)
+                        fake = _fake_quantize_affine(
+                            input, (1, 2), scale, zp, torch.int8
+                        )
+                        self.assertTrue(fake.isfinite().all())
+                        torch.testing.assert_close(fake[0], input[0], rtol=0, atol=0)
 
     def test_quantize_affine_zero_point_none(self):
         # zero_point=None means a zero point of 0, as in dequantize_affine
