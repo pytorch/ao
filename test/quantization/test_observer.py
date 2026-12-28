@@ -169,6 +169,55 @@ class TestQuantFlow(TestCase):
             <= obs.loss_fn(example_input, min_val, max_val) + 1e6
         )
 
+    def test_mse_observer_asymmetric_one_sided(self):
+        """Under MappingType.ASYMMETRIC, MSE search must preserve range asymmetry
+        and never underperform MinMax on one-sided or shifted activations (#5280).
+        """
+        from torchao.quantization.granularity import PerRow
+        from torchao.quantization.quant_primitives import _fake_quantize_affine
+
+        for name, fn in [
+            ("relu", torch.relu),
+            ("gelu", torch.nn.functional.gelu),
+            ("sigmoid", torch.sigmoid),
+            ("neg_relu", lambda t: -torch.relu(t)),
+            ("shifted", lambda t: t + 10.0),
+            ("randn", lambda t: t),
+        ]:
+            x = fn(torch.randn(8, 512, generator=torch.Generator().manual_seed(0)))
+            mm_obs = AffineQuantizedMinMaxObserver(
+                MappingType.ASYMMETRIC,
+                torch.int8,
+                PerRow(),
+                quant_min=-8,
+                quant_max=7,
+            )
+            mm_obs(x)
+            s_mm, zp_mm = mm_obs.calculate_qparams()
+            fq_mm = _fake_quantize_affine(x, (1, 512), s_mm, zp_mm, torch.int8, -8, 7)
+            mse_mm = float(((x - fq_mm) ** 2).mean())
+
+            mse_obs = AffineQuantizedMSEObserver(
+                MappingType.ASYMMETRIC,
+                torch.int8,
+                PerRow(),
+                quant_min=-8,
+                quant_max=7,
+                steps=100,
+            )
+            mse_obs(x)
+            s_mse, zp_mse = mse_obs.calculate_qparams()
+            fq_mse = _fake_quantize_affine(
+                x, (1, 512), s_mse, zp_mse, torch.int8, -8, 7
+            )
+            mse_mse = float(((x - fq_mse) ** 2).mean())
+
+            self.assertLessEqual(
+                mse_mse,
+                mse_mm + 1e-7,
+                f"MSEObserver ({mse_mse:.6f}) worse than MinMax ({mse_mm:.6f}) on {name}",
+            )
+
     def test_fixed_qparams_observer(self):
         obs = AffineQuantizedFixedQParamObserver(
             MappingType.SYMMETRIC,

@@ -355,18 +355,34 @@ class AffineQuantizedMSEObserver(AffineQuantizedObserverBase):
         min_val = torch.amin(input_detached, dim=reduction_dims, keepdim=False)
         max_val = torch.amax(input_detached, dim=reduction_dims, keepdim=False)
 
-        range_val = torch.max(min_val.abs(), max_val)
-        optimal_loss = torch.zeros_like(min_val) + 1e9
+        best_min = min_val.clone()
+        best_max = max_val.clone()
+        optimal_loss = torch.full_like(min_val, float("inf"))
 
-        # check which clip range could produce smallest loss
-        for i in range(1, self.steps + 1):
-            thres = range_val / self.steps * i
-            current_loss = self.loss_fn(input, -thres, thres)
-            min_val = torch.where(current_loss < optimal_loss, -thres, min_val)
-            max_val = torch.where(current_loss < optimal_loss, thres, max_val)
-            optimal_loss = torch.min(current_loss, optimal_loss)
+        if self.mapping_type == MappingType.ASYMMETRIC:
+            # Preserve the observed range's asymmetry and sign relative to zero
+            # instead of forcing a symmetric [-thres, +thres] clip range.
+            for i in range(1, self.steps + 1):
+                scale = i / self.steps
+                cand_min = min_val * scale
+                cand_max = max_val * scale
+                current_loss = self.loss_fn(input, cand_min, cand_max)
+                mask = current_loss < optimal_loss
+                best_min = torch.where(mask, cand_min, best_min)
+                best_max = torch.where(mask, cand_max, best_max)
+                optimal_loss = torch.where(mask, current_loss, optimal_loss)
+        else:
+            range_val = torch.max(min_val.abs(), max_val.abs())
+            # check which clip range could produce smallest loss
+            for i in range(1, self.steps + 1):
+                thres = range_val / self.steps * i
+                current_loss = self.loss_fn(input, -thres, thres)
+                mask = current_loss < optimal_loss
+                best_min = torch.where(mask, -thres, best_min)
+                best_max = torch.where(mask, thres, best_max)
+                optimal_loss = torch.where(mask, current_loss, optimal_loss)
 
-        return min_val, max_val
+        return best_min, best_max
 
     def forward(self, input):
         if not (self.run_once and self.calibrated):
