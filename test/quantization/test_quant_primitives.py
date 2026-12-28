@@ -520,6 +520,48 @@ class TestQuantPrimitives(unittest.TestCase):
         self.assertTrue(torch.equal(quantized, quantized_ref))
         self.assertTrue(torch.equal(dequantized, dequantized_ref))
 
+    def test_quantize_affine_fp16_subnormal_scale(self):
+        scale = torch.tensor([2**-20, 2**-8], dtype=torch.float16)
+        codes = torch.tensor([[-16, -8, 0, 8, 16], [-16, -8, 0, 8, 16]])
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                input = (codes * scale[:, None]).to(dtype)
+                quantized = quantize_affine(input, (1, 5), scale, None, torch.int8)
+                torch.testing.assert_close(quantized, codes.to(torch.int8))
+                for domain in (ZeroPointDomain.INT, ZeroPointDomain.NONE):
+                    fake = _fake_quantize_affine(
+                        input,
+                        (1, 5),
+                        scale,
+                        None,
+                        torch.int8,
+                        zero_point_domain=domain,
+                    )
+                    torch.testing.assert_close(fake, input, rtol=0, atol=0)
+
+    def test_choose_qparams_affine_fp16_scale_floor(self):
+        input = torch.tensor([[0.0, 0.0], [-(2**-30), 2**-30], [-(2**-13), 2**-13]])
+        scale, _ = choose_qparams_affine(
+            input,
+            MappingType.SYMMETRIC,
+            (1, 2),
+            torch.int8,
+            scale_dtype=torch.float16,
+        )
+        self.assertTrue((scale > 0).all())
+        self.assertEqual(scale[0].item(), 2**-24)
+        self.assertEqual(scale[1].item(), 2**-24)
+        self.assertEqual(scale[2].item(), 2**-20)
+        explicit_scale, _ = choose_qparams_affine(
+            input,
+            MappingType.SYMMETRIC,
+            (1, 2),
+            torch.int8,
+            scale_dtype=torch.float16,
+            eps=2**-12,
+        )
+        torch.testing.assert_close(explicit_scale, torch.full_like(scale, 2**-12))
+
     def test_quantize_affine_zero_point_none(self):
         # zero_point=None means a zero point of 0, as in dequantize_affine
         input = torch.randn(4, 8)

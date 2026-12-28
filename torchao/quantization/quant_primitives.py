@@ -511,7 +511,11 @@ def _quantize_affine_no_dtype_cast(
         # with numel=0 which we handle by unifying the two
         zero_point = None
 
-    quant = _Round.apply(input * (1.0 / scale))
+    # An FP16 subnormal scale can have a reciprocal larger than FP16 max.
+    scaled_input = (
+        input / scale if scale.dtype == torch.float16 else input * (1.0 / scale)
+    )
+    quant = _Round.apply(scaled_input)
     if zero_point is not None:
         quant = quant + zero_point
     quant = _ClampSTE.apply(quant, quant_min, quant_max)
@@ -743,7 +747,11 @@ def _quantize_affine_no_zero_point_no_dtype_cast(
         # with numel=0 which we handle by unifying the two
         zero_point = None
 
-    quant = _ClampSTE.apply(_Round.apply(input * (1.0 / scale)), quant_min, quant_max)
+    # Avoid overflowing the reciprocal of FP16 subnormal scales.
+    scaled_input = (
+        input / scale if scale.dtype == torch.float16 else input * (1.0 / scale)
+    )
+    quant = _ClampSTE.apply(_Round.apply(scaled_input), quant_min, quant_max)
     quant = quant.view(original_shape)
 
     return quant
@@ -1557,6 +1565,10 @@ def _choose_qparams_affine(
         scale_dtype = input.dtype
     if eps is None:
         eps = torch.finfo(input.dtype).smallest_normal
+        if scale_dtype == torch.float16:
+            # Keep representable subnormal scales instead of rounding to zero.
+            finfo = torch.finfo(scale_dtype)
+            eps = max(eps, finfo.smallest_normal * finfo.eps)
 
     assert len(block_size) == input.dim(), (
         f"Got input dim:{input.dim()}, block_size: {block_size}"

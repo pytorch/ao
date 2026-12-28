@@ -35,6 +35,41 @@ class TestIntxUnpackedToInt8Tensor(TestCase):
             version=2,
         )
 
+    def test_intx_fp16_weight_scale_small_rows(self):
+        weights = torch.tensor(
+            [
+                [-(2**-12), -(2**-13), 0, 2**-13, 2**-12],
+                [-1.0, -0.5, 0, 0.5, 1.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0],
+                [-(2**-30), 0.0, 0.0, 0.0, 2**-30],
+            ]
+        )
+        configs = (
+            IntxWeightOnlyConfig(weight_dtype=torch.int8, scale_dtype=torch.float16),
+            Int8DynamicActivationIntxWeightConfig(
+                weight_dtype=torch.int8,
+                weight_scale_dtype=torch.float16,
+                weight_granularity=PerAxis(0),
+            ),
+        )
+        for config in configs:
+            with self.subTest(config=type(config).__name__):
+                model = torch.nn.Sequential(torch.nn.Linear(5, 4, bias=False))
+                with torch.no_grad():
+                    model[0].weight.copy_(weights)
+                quantize_(model, config)
+                weight = model[0].weight
+                self.assertEqual(weight.scale.dtype, torch.float16)
+                self.assertTrue((weight.scale > 0).all())
+                expected = (weights / weight.scale.float()).round().clamp(-128, 127)
+                torch.testing.assert_close(weight.qdata, expected.to(torch.int8))
+                torch.testing.assert_close(
+                    weight.dequantize(),
+                    expected * weight.scale.float(),
+                    rtol=0,
+                    atol=0,
+                )
+
     def test_embedding(self):
         dtype = torch.bfloat16
         device = "cpu"
