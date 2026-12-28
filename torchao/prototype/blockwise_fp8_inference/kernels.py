@@ -59,6 +59,8 @@ def _build_act_quant_kernel() -> Optional[Callable]:
         offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         x = tl.load(x_ptr + offs).to(tl.float32)
         s = tl.max(tl.abs(x)) / 448.0
+        # Zero blocks need a nonzero divisor. Preserve the scale of small nonzero blocks.
+        s = tl.where(s == 0, 1.0, s)
         y = x / s
         y = y.to(y_ptr.dtype.element_ty)
         tl.store(y_ptr + offs, y)

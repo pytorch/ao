@@ -6,6 +6,7 @@
 
 import pytest
 import torch
+from torch.utils._triton import has_triton
 
 from packaging import version
 
@@ -13,7 +14,7 @@ triton = pytest.importorskip("triton", reason="Triton required to run this test"
 
 from torchao.prototype.blockwise_fp8_inference.kernels import fp8_blockwise_act_quant
 from torchao.quantization.quantize_.workflows.float8.kernels import _blockwise_fp8_gemm
-from torchao.utils import is_sm_at_least_90
+from torchao.utils import is_sm_at_least_89, is_sm_at_least_90
 
 BLOCKWISE_SIZE_MNK = [
     (2, 512, 128),
@@ -23,6 +24,25 @@ BLOCKWISE_SIZE_MNK = [
     (26, 18944, 1664),
     (67, 6656, 1408),
 ]
+
+
+@pytest.mark.skipif(
+    not has_triton() or (torch.accelerator.is_available() and not is_sm_at_least_89()),
+    reason="Requires Triton on CPU or SM89+",
+)
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+def test_fp8_blockwise_act_quant_zero_blocks(dtype):
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    x = torch.zeros((2, 256), device=device, dtype=torch.bfloat16)
+    # Keep a small nonzero block next to the zeros to catch a fixed scale floor.
+    x[1, 128:] = 2**-22
+
+    q, scales = fp8_blockwise_act_quant(x, block_size=128, dtype=dtype)
+
+    assert torch.isfinite(scales).all()
+    assert (scales > 0).all()
+    restored = q.float() * scales.repeat_interleave(128, dim=-1)
+    torch.testing.assert_close(restored, x.float(), rtol=1e-5, atol=0)
 
 
 def _weight_quant_reference(w: torch.Tensor, block_size: int, dtype: torch.dtype):
