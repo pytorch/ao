@@ -533,3 +533,422 @@ def test_nvfp4_cpu_validation_errors():
     for fn in bad_calls:
         with pytest.raises(RuntimeError):
             fn()
+
+
+def _run_with_forced_tier(monkeypatch, tier: str, fn):
+    monkeypatch.setenv("TORCHAO_NVFP4_FORCE_TIER", tier)
+    try:
+        return fn()
+    except RuntimeError as exc:
+        if "is not supported" in str(exc):
+            pytest.skip(str(exc))
+        raise
+
+
+@skip_if_no_nvfp4_cpu
+@pytest.mark.parametrize("tier", ["scalar", "base", "vbmi", "bf16"])
+def test_nvfp4_cpu_all_tiers_parity(monkeypatch, tier):
+    # 1) All 256 E4M3FN scale bytes through 8row_mt1 (M=1, N=256, K=128) and
+    #    activation scales (M=256, N=8, K=128), both unswizzled and swizzled.
+    K, num_blocks = 128, 8
+    scale_u8 = torch.zeros((256, num_blocks), dtype=torch.uint8)
+    scale_u8[:, 0] = torch.arange(256, dtype=torch.uint8)
+    scale_fp8 = scale_u8.view(torch.float8_e4m3fn)
+    expected_scales = scale_fp8[:, 0].to(torch.float32)
+    finite_indices = torch.tensor(_FINITE_E4M3, dtype=torch.long)
+
+    nibbles_256 = torch.zeros((256, K), dtype=torch.uint8)
+    nibbles_256[:, 0] = 2
+    qdata_256 = pack_uint4(nibbles_256)
+    input_row = torch.zeros((1, K), dtype=torch.float32)
+    input_row[0, 0] = 1.0
+    qdata_1 = qdata_256[:1].contiguous()
+    scale_1 = torch.ones((1, num_blocks), dtype=torch.float32).to(torch.float8_e4m3fn)
+    qdata_8 = qdata_256[:8].contiguous()
+    scale_8 = torch.ones((8, num_blocks), dtype=torch.float32).to(torch.float8_e4m3fn)
+
+    def _check_all_tiers():
+        for is_swizzled in (False, True):
+            scale_256_arg = to_blocked(scale_fp8) if is_swizzled else scale_fp8
+            scale_1_arg = to_blocked(scale_1) if is_swizzled else scale_1
+            scale_8_arg = to_blocked(scale_8) if is_swizzled else scale_8
+            for dtype in (torch.float32, torch.bfloat16):
+                linear_out = _linear_cpu(
+                    input_row.to(dtype), qdata_256, scale_256_arg, swiz=is_swizzled
+                )[0]
+                assert torch.equal(
+                    linear_out[finite_indices], expected_scales[finite_indices]
+                )
+                assert torch.isnan(linear_out[0x7F]) and torch.isnan(linear_out[0xFF])
+
+            mm_weight_scales = _scaled_mm_cpu(
+                qdata_1,
+                scale_1_arg,
+                qdata_256,
+                scale_256_arg,
+                a_swiz=is_swizzled,
+                w_swiz=is_swizzled,
+            )[0]
+            assert torch.equal(
+                mm_weight_scales[finite_indices], expected_scales[finite_indices]
+            )
+            assert torch.isnan(mm_weight_scales[0x7F]) and torch.isnan(
+                mm_weight_scales[0xFF]
+            )
+
+            mm_act_scales = _scaled_mm_cpu(
+                qdata_256,
+                scale_256_arg,
+                qdata_8,
+                scale_8_arg,
+                a_swiz=is_swizzled,
+                w_swiz=is_swizzled,
+            )[:, 0]
+            assert torch.equal(
+                mm_act_scales[finite_indices], expected_scales[finite_indices]
+            )
+            assert torch.isnan(mm_act_scales[0x7F]) and torch.isnan(mm_act_scales[0xFF])
+
+        # 2) Max-magnitude E2M1 (+/-6 * +/-6 across K=128) stressing VPMADDUBSW.
+        alt_pos_neg = torch.tensor([7, 15], dtype=torch.uint8).repeat(K // 2)
+        alt_neg_pos = torch.tensor([15, 7], dtype=torch.uint8).repeat(K // 2)
+        act_nibbles = torch.stack(
+            [
+                torch.full((K,), 7, dtype=torch.uint8),
+                torch.full((K,), 15, dtype=torch.uint8),
+                alt_pos_neg,
+                alt_neg_pos,
+            ]
+        )
+        weight_nibbles = torch.cat([act_nibbles, act_nibbles], dim=0)
+        act_scales = torch.ones((4, num_blocks), dtype=torch.float32).to(
+            torch.float8_e4m3fn
+        )
+        weight_scales = torch.ones((8, num_blocks), dtype=torch.float32).to(
+            torch.float8_e4m3fn
+        )
+        expected_max = (
+            _E2M1_VALS[act_nibbles.long()] @ _E2M1_VALS[weight_nibbles.long()].t()
+        )
+        assert torch.equal(
+            _scaled_mm_cpu(
+                pack_uint4(act_nibbles),
+                act_scales,
+                pack_uint4(weight_nibbles),
+                weight_scales,
+            ),
+            expected_max,
+        )
+        assert torch.equal(
+            _linear_cpu(
+                _E2M1_VALS[act_nibbles.long()],
+                pack_uint4(weight_nibbles),
+                weight_scales,
+            ),
+            expected_max,
+        )
+
+        # 3) M=1 (8-row decode + N%8 tail) and M=15 (8+4+2+1 rows), N=13, K=144 (K-tail).
+        torch.manual_seed(5276)
+        N, K_tail = 13, 144
+        per_tensor_scale = torch.tensor(1.25, dtype=torch.float32)
+        for is_swizzled in (False, True):
+            for dtype in (torch.float32, torch.bfloat16, torch.float16):
+                weight = _make_weight(
+                    N,
+                    K_tail,
+                    dtype,
+                    is_swizzled=is_swizzled,
+                    pts=per_tensor_scale,
+                )
+                bias = torch.randn(N, dtype=dtype)
+                for M in (1, 15):
+                    x = torch.randn(M, K_tail, dtype=dtype)
+                    _assert_close(
+                        _linear_cpu(
+                            x,
+                            weight.qdata,
+                            weight.scale,
+                            per_tensor_scale,
+                            is_swizzled,
+                            bias,
+                            dtype,
+                        ),
+                        _ref_linear(x, weight, bias, dtype),
+                        dtype,
+                    )
+                    if dtype in (torch.float32, torch.bfloat16):
+                        x_quant = NVFP4Tensor.to_nvfp4(
+                            x,
+                            per_tensor_scale=per_tensor_scale,
+                            is_swizzled_scales=is_swizzled,
+                        )
+                        _assert_close(
+                            _scaled_mm_cpu(
+                                x_quant.qdata,
+                                x_quant.scale,
+                                weight.qdata,
+                                weight.scale,
+                                per_tensor_scale * per_tensor_scale,
+                                is_swizzled,
+                                is_swizzled,
+                                bias,
+                                dtype,
+                            ),
+                            _ref_linear(x_quant, weight, bias, dtype),
+                            dtype,
+                        )
+
+    _run_with_forced_tier(monkeypatch, tier, _check_all_tiers)
+
+    if tier == "scalar":
+        monkeypatch.setenv("TORCHAO_NVFP4_FORCE_TIER", "bogus")
+        weight_qdata = torch.zeros((8, 8), dtype=torch.uint8)
+        weight_scale = torch.ones((8, 1), dtype=torch.float8_e4m3fn)
+        with pytest.raises(RuntimeError, match="unknown tier"):
+            _linear_cpu(torch.zeros((1, 16)), weight_qdata, weight_scale)
+        with pytest.raises(RuntimeError, match="unknown tier"):
+            _scaled_mm_cpu(
+                weight_qdata[:1], weight_scale[:1], weight_qdata, weight_scale
+            )
+
+
+@skip_if_no_nvfp4_cpu
+def test_nvfp4_cpu_skinny_n_large_m_and_workspace(monkeypatch):
+    torch.manual_seed(2027)
+    for M, N, K in ((256, 16, 256), (137, 13, 144)):
+        for dtype in (torch.float32, torch.bfloat16):
+            x = torch.randn(M, K, dtype=dtype)
+            weight = _make_weight(N, K, dtype, is_swizzled=(N == 13))
+            x_quant = NVFP4Tensor.to_nvfp4(x, is_swizzled_scales=(N == 13))
+            bias = torch.randn(N, dtype=dtype)
+
+            def run_linear():
+                return _linear_cpu(
+                    x,
+                    weight.qdata,
+                    weight.scale,
+                    None,
+                    weight.is_swizzled_scales,
+                    bias,
+                    dtype,
+                )
+
+            def run_scaled_mm():
+                return _scaled_mm_cpu(
+                    x_quant.qdata,
+                    x_quant.scale,
+                    weight.qdata,
+                    weight.scale,
+                    None,
+                    x_quant.is_swizzled_scales,
+                    weight.is_swizzled_scales,
+                    bias,
+                    dtype,
+                )
+
+            ref_linear = _run_with_forced_tier(monkeypatch, "scalar", run_linear)
+            ref_scaled_mm = _run_with_forced_tier(monkeypatch, "scalar", run_scaled_mm)
+            for tier in ("base", "vbmi", "bf16"):
+                try:
+                    got_linear = _run_with_forced_tier(monkeypatch, tier, run_linear)
+                    got_scaled_mm = _run_with_forced_tier(
+                        monkeypatch, tier, run_scaled_mm
+                    )
+                except pytest.skip.Exception:
+                    continue
+                _assert_close(got_linear, ref_linear, dtype)
+                _assert_close(got_scaled_mm, ref_scaled_mm, dtype)
+
+    # With M=64, N=64 (num_n_tiles >= num_m_chunks), N-parallel kMaxMChunk=64 runs
+    # multithreaded on any core count, hitting 128 KiB TLS reuse and 4 MiB (> 2 MiB) heap fallback.
+    monkeypatch.delenv("TORCHAO_NVFP4_FORCE_TIER", raising=False)
+    x_tls = torch.randn(64, 512, dtype=torch.float32)
+    weight_tls = _make_weight(64, 512, torch.float32)
+    ref_tls = _ref_linear(x_tls, weight_tls, None, torch.float32)
+    for _ in range(2):
+        _assert_close(
+            _linear_cpu(x_tls, weight_tls.qdata, weight_tls.scale),
+            ref_tls,
+            torch.float32,
+        )
+
+    x_large = torch.randn(64, 16384, dtype=torch.float32)
+    weight_large = _make_weight(64, 16384, torch.float32)
+    ref_large = _run_with_forced_tier(
+        monkeypatch,
+        "scalar",
+        lambda: _linear_cpu(x_large, weight_large.qdata, weight_large.scale),
+    )
+    monkeypatch.delenv("TORCHAO_NVFP4_FORCE_TIER", raising=False)
+    torch.testing.assert_close(
+        _linear_cpu(x_large, weight_large.qdata, weight_large.scale),
+        ref_large,
+        atol=1e-3,
+        rtol=1e-4,
+    )
+
+
+@skip_if_no_nvfp4_cpu
+def test_nvfp4_cpu_fallback_consistency():
+    torch.manual_seed(9001)
+    M, N, K = 8, 16, 128
+    per_tensor_scale = torch.tensor(1.5, dtype=torch.float32)
+    x = torch.randn(M, K, dtype=torch.float32)
+    weight_hp = torch.randn(N, K, dtype=torch.float32)
+    weight_only = NVFP4Tensor.to_nvfp4(weight_hp, per_tensor_scale=per_tensor_scale)
+    weight_dynamic = NVFP4Tensor.to_nvfp4(
+        weight_hp,
+        per_tensor_scale=per_tensor_scale,
+        act_quant_kwargs=QuantizeTensorToNVFP4Kwargs(use_dynamic_per_tensor_scale=True),
+    )
+    x_quant = NVFP4Tensor.to_nvfp4(x, per_tensor_scale=per_tensor_scale)
+
+    def make_nvfp4_tensor(
+        qdata, scale, orig_dtype=torch.float32, act_quant_kwargs=None
+    ):
+        return NVFP4Tensor(
+            qdata,
+            scale,
+            16,
+            orig_dtype,
+            per_tensor_scale,
+            None,
+            False,
+            False,
+            act_quant_kwargs,
+        )
+
+    # 1) Column-sliced non-contiguous weight (weight-only & dynamic).
+    weight_only_col, weight_dynamic_col = weight_only[:, :64], weight_dynamic[:, :64]
+    assert (
+        not weight_only_col.qdata.is_contiguous()
+        and not weight_dynamic_col.qdata.is_contiguous()
+    )
+    x_sliced = x[:, :64].contiguous()
+    _assert_close(
+        F.linear(x_sliced, weight_only_col),
+        _ref_linear(x_sliced, weight_only_col, None, torch.float32),
+        torch.float32,
+    )
+    x_sliced_quant = NVFP4Tensor.to_nvfp4(
+        x_sliced,
+        per_tensor_scale=per_tensor_amax_to_scale(x_sliced.abs().max()),
+    )
+    _assert_close(
+        F.linear(x_sliced, weight_dynamic_col),
+        _ref_linear(x_sliced_quant, weight_dynamic_col, None, torch.float32),
+        torch.float32,
+    )
+
+    # 2) Strided non-contiguous qdata on activation & weight (with bias).
+    bias_half = torch.randn(N // 2, dtype=torch.float32)
+    weight_only_noncontig = make_nvfp4_tensor(
+        weight_only.qdata[::2], weight_only.scale[::2]
+    )
+    weight_dynamic_noncontig = make_nvfp4_tensor(
+        weight_dynamic.qdata[::2],
+        weight_dynamic.scale[::2],
+        act_quant_kwargs=weight_dynamic.act_quant_kwargs,
+    )
+    act_noncontig = make_nvfp4_tensor(x_quant.qdata[::2], x_quant.scale[::2])
+    assert (
+        not weight_only_noncontig.qdata.is_contiguous()
+        and not act_noncontig.qdata.is_contiguous()
+    )
+    _assert_close(
+        F.linear(x, weight_only_noncontig, bias_half),
+        _ref_linear(x, weight_only_noncontig, bias_half, torch.float32),
+        torch.float32,
+    )
+    ref_noncontig = _ref_linear(
+        act_noncontig, weight_dynamic_noncontig, bias_half, torch.float32
+    )
+    _assert_close(
+        F.linear(act_noncontig, weight_dynamic_noncontig, bias_half),
+        ref_noncontig,
+        torch.float32,
+    )
+    _assert_close(
+        torch.mm(act_noncontig, weight_dynamic_noncontig.t()),
+        _ref_linear(act_noncontig, weight_dynamic_noncontig, None, torch.float32),
+        torch.float32,
+    )
+    _assert_close(
+        torch.addmm(bias_half, act_noncontig, weight_dynamic_noncontig.t()),
+        ref_noncontig,
+        torch.float32,
+    )
+
+    # 3) Non-float8 scale, float64 orig_dtype, and mixed a/b orig_dtype fallback.
+    weight_f32_scale = make_nvfp4_tensor(weight_only.qdata, weight_only.scale.float())
+    weight_dynamic_f32_scale = make_nvfp4_tensor(
+        weight_dynamic.qdata,
+        weight_dynamic.scale.float(),
+        act_quant_kwargs=weight_dynamic.act_quant_kwargs,
+    )
+    _assert_close(
+        F.linear(x, weight_f32_scale),
+        _ref_linear(x, weight_f32_scale, None, torch.float32),
+        torch.float32,
+    )
+    _assert_close(
+        F.linear(x_quant, weight_dynamic_f32_scale),
+        _ref_linear(x_quant, weight_dynamic_f32_scale, None, torch.float32),
+        torch.float32,
+    )
+
+    weight_f64 = make_nvfp4_tensor(
+        weight_dynamic.qdata,
+        weight_dynamic.scale,
+        orig_dtype=torch.float64,
+        act_quant_kwargs=weight_dynamic.act_quant_kwargs,
+    )
+    act_f64 = make_nvfp4_tensor(x_quant.qdata, x_quant.scale, orig_dtype=torch.float64)
+    out_f64 = F.linear(act_f64, weight_f64)
+    assert out_f64.dtype == torch.float64
+    torch.testing.assert_close(
+        out_f64,
+        F.linear(
+            act_f64.dequantize(torch.float64), weight_f64.dequantize(torch.float64)
+        ),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+    weight_bf16_noncontig = make_nvfp4_tensor(
+        weight_dynamic.qdata[::2],
+        weight_dynamic.scale[::2],
+        orig_dtype=torch.bfloat16,
+        act_quant_kwargs=weight_dynamic.act_quant_kwargs,
+    )
+    bias_bf16 = bias_half.to(torch.bfloat16)
+    _assert_close(
+        F.linear(act_noncontig, weight_bf16_noncontig, bias_bf16),
+        _ref_linear(act_noncontig, weight_bf16_noncontig, bias_bf16, torch.float32),
+        torch.float32,
+    )
+
+    # 4) 1D flattened swizzled scale on weight-only linear/mm/addmm (no IndexError).
+    weight_swizzled = _make_weight(N, K, torch.float32, is_swizzled=True)
+    weight_swizzled_1d = NVFP4Tensor(
+        weight_swizzled.qdata,
+        weight_swizzled.scale.reshape(-1),
+        16,
+        torch.float32,
+        None,
+        None,
+        True,
+        False,
+        None,
+    )
+    bias_full = torch.randn(N, dtype=torch.float32)
+    ref_swizzled = _ref_linear(x, weight_swizzled, None, torch.float32)
+    ref_swizzled_bias = _ref_linear(x, weight_swizzled, bias_full, torch.float32)
+    _assert_close(F.linear(x, weight_swizzled_1d), ref_swizzled, torch.float32)
+    _assert_close(torch.mm(x, weight_swizzled_1d.t()), ref_swizzled, torch.float32)
+    _assert_close(
+        torch.addmm(bias_full, x, weight_swizzled_1d.t()),
+        ref_swizzled_bias,
+        torch.float32,
+    )

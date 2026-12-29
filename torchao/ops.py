@@ -458,7 +458,7 @@ def _(
     bias: Optional[Tensor],
     out_dtype: torch.dtype,
 ) -> Tensor:
-    assert weight_qdata.dim() == 2
+    assert input.dim() >= 1 and weight_qdata.dim() == 2
     N = weight_qdata.size(0)
     return input.new_empty(*input.shape[:-1], N, dtype=out_dtype)
 

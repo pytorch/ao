@@ -4,16 +4,26 @@
 // This source code is licensed under the BSD 3-Clause license found in the
 // LICENSE file in the root directory of this source tree.
 
+// Compile and register these AVX-512 kernels only on x86-64 toolchains with
+// AVX-512 enabled (not MSVC/MinGW/AArch64/non-AVX-512 builds) so non-AVX-512
+// wheels keep PyTorch's vectorized NEON/OpenBLAS/AVX2 dequantize+linear path.
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER) &&          \
-    defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+    !defined(__MINGW32__) && defined(__AVX512F__) && defined(__AVX512BW__) &&  \
+    defined(__AVX512VL__)
 #define TORCHAO_NVFP4_ENABLE_AVX512 1
+#if (!defined(__GNUC__) && !defined(__clang__)) ||                             \
+    (defined(__clang__) && __clang_major__ >= 10) ||                           \
+    (defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 10)
+#define TORCHAO_NVFP4_ENABLE_AVX512_BF16 1
 #endif
+#endif
+
+#if defined(TORCHAO_NVFP4_ENABLE_AVX512)
 
 // Under -march=native on AVX-512 build hosts, pin GCC's translation-unit
 // baseline to Skylake-X AVX-512 before <immintrin.h> so sub-ISAs (VNNI, VBMI,
 // BF16, VBMI2, IFMA) never leak into baseline or lambda instantiations.
-#if defined(__GNUC__) && !defined(__clang__) &&                                \
-    defined(TORCHAO_NVFP4_ENABLE_AVX512)
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC target(                                                            \
     "avx512f,avx512bw,avx512vl,avx512dq,fma,f16c,no-avx512vnni,no-avx512vbmi,no-avx512vbmi2,no-avx512bf16,no-avx512bitalg,no-avx512vpopcntdq,no-avx512ifma")
 #endif
@@ -25,9 +35,7 @@
 #include <c10/util/Unroll.h>
 #include <torch/all.h>
 
-#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
-#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -36,18 +44,12 @@
 #include <memory>
 #include <optional>
 #include <type_traits>
-#include <vector>
 
-#if (defined(__x86_64__) || defined(_M_X64)) &&                                \
-    (defined(__GNUC__) || defined(__clang__))
 #define TORCHAO_NOINLINE __attribute__((noinline))
-#define TORCHAO_NO_AVX512 __attribute__((noinline, target("no-avx512f")))
-#define TORCHAO_NO_AVX512_INLINE __attribute__((target("no-avx512f")))
-#else
-#define TORCHAO_NOINLINE
-#define TORCHAO_NO_AVX512
-#define TORCHAO_NO_AVX512_INLINE
-#endif
+#define TORCHAO_NO_AVX512                                                      \
+  __attribute__((noinline, target("no-avx,no-fma,no-f16c")))
+#define TORCHAO_NO_AVX512_INLINE                                               \
+  __attribute__((target("no-avx,no-fma,no-f16c")))
 
 namespace torchao {
 namespace {
@@ -71,18 +73,18 @@ struct Fp8E4M3Lut {
   alignas(64) uint16_t bf16[256];
 };
 
-#if defined(__clang__) && (defined(__x86_64__) || defined(_M_X64))
-#pragma clang attribute push(__attribute__((target("no-avx512f"))),            \
+#if defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-avx,no-fma,no-f16c"))), \
                              apply_to = function)
-#elif defined(__GNUC__) && (defined(__x86_64__) || defined(_M_X64))
+#elif defined(__GNUC__)
 #pragma GCC push_options
-#pragma GCC target("no-avx512f")
+#pragma GCC target("no-avx,no-fma,no-f16c")
 #endif
 
 // Unified scale row accessor for row-major (group_stride=4) and cuBLAS 128x4
 // swizzled (group_stride=512) float8_e4m3fn layouts. Defined inside the
-// no-avx512f region so its target features are a subset of scalar and Tier 1-3
-// callers alike, allowing full inlining into every caller.
+// no-avx,no-fma,no-f16c region so its target features are a subset of scalar
+// and Tier 1-3 callers alike, allowing full inlining into every caller.
 struct ScaleRow {
   const uint8_t *base;
   int64_t group_stride;
@@ -436,8 +438,6 @@ TORCHAO_NO_AVX512 void nvfp4_scaled_mm_scalar_impl(const ScaledMmParams &p) {
 // x86 AVX-512 Kernels (3 Target-Isolated Tiers: Base / VNNI+VBMI / BF16+VBMI)
 // ============================================================================
 
-#if defined(TORCHAO_NVFP4_ENABLE_AVX512)
-
 alignas(64) constexpr uint8_t kE2M1Bias12[16] = {
     12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0,
 };
@@ -463,27 +463,58 @@ alignas(64) constexpr int32_t kIdxScaleDup16[16] = {
     0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7,
 };
 
-struct AlignedDeleter {
-  void operator()(void *ptr) const { std::free(ptr); }
+constexpr size_t kMaxTlsWorkspaceBytes = 2u * 1024u * 1024u;
+
+enum : int {
+  kSlotLinearAct = 0,
+  kSlotScaledActQ = 1,
+  kSlotScaledNegBias = 2,
+  kSlotScaledActScale = 3,
 };
 
-template <typename T, size_t StackN> struct AlignedWorkspace {
+struct ThreadLocalAlignedBuf {
+  void *ptr = nullptr;
+  size_t cap = 0;
+
+  TORCHAO_NO_AVX512_INLINE ~ThreadLocalAlignedBuf() { std::free(ptr); }
+
+  TORCHAO_NO_AVX512_INLINE void *acquire(size_t bytes) {
+    if (bytes > cap) {
+      void *raw = nullptr;
+      TORCH_CHECK(posix_memalign(&raw, 64, bytes) == 0,
+                  "nvfp4_cpu: failed to allocate aligned workspace");
+      std::free(ptr);
+      ptr = raw;
+      cap = bytes;
+    }
+    return ptr;
+  }
+};
+
+template <typename T, size_t StackN, int Slot> struct AlignedWorkspace {
   alignas(64) T stack[StackN];
-  std::unique_ptr<T[], AlignedDeleter> heap;
+  void *heap_raw = nullptr;
   T *data = nullptr;
 
-  explicit AlignedWorkspace(size_t count) {
+  TORCHAO_NO_AVX512_INLINE explicit AlignedWorkspace(size_t count) {
     if (count <= StackN) {
       data = stack;
       return;
     }
-    void *raw = nullptr;
-    TORCH_CHECK(
-        posix_memalign(&raw, 64, (count * sizeof(T) + 63u) & ~size_t(63u)) == 0,
-        "nvfp4_linear_cpu: failed to allocate aligned workspace");
-    heap.reset(static_cast<T *>(raw));
-    data = heap.get();
+    const size_t bytes = (count * sizeof(T) + 63u) & ~size_t(63u);
+    if (bytes <= kMaxTlsWorkspaceBytes) {
+      thread_local ThreadLocalAlignedBuf tls;
+      data = static_cast<T *>(tls.acquire(bytes));
+      return;
+    }
+    TORCH_CHECK(posix_memalign(&heap_raw, 64, bytes) == 0,
+                "nvfp4_cpu: failed to allocate aligned workspace");
+    data = static_cast<T *>(heap_raw);
   }
+
+  TORCHAO_NO_AVX512_INLINE ~AlignedWorkspace() { std::free(heap_raw); }
+  AlignedWorkspace(const AlignedWorkspace &) = delete;
+  AlignedWorkspace &operator=(const AlignedWorkspace &) = delete;
 };
 
 struct PackedActView {
@@ -519,7 +550,8 @@ TORCHAO_NO_AVX512_INLINE inline bool cpu_has_avx512_vnni_vbmi() {
 }
 
 TORCHAO_NO_AVX512_INLINE inline bool cpu_has_avx512bf16() {
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(TORCHAO_NVFP4_ENABLE_AVX512_BF16) &&                               \
+    (defined(__GNUC__) || defined(__clang__))
   static const bool s = __builtin_cpu_supports("avx512bf16");
   return s;
 #else
@@ -535,7 +567,8 @@ TORCHAO_NO_AVX512_INLINE inline bool cpu_has_avx512bf16() {
 // always_inline _mm512_* intrinsics with the full command-line feature set, so
 // Clang rejects negative no-avx512* attributes on functions calling _mm512_*.
 // Because Tiers 1-2 use explicit baseline/VNNI+VBMI intrinsics and output
-// stores live in no-avx512f, objdump -d confirms 0 sub-ISA leaks on Clang too.
+// stores live in no-avx,no-fma,no-f16c, objdump -d confirms 0 sub-ISA leaks on
+// Clang too.
 #if defined(__clang__)
 #pragma clang attribute pop
 #pragma clang attribute push(                                                  \
@@ -1134,6 +1167,8 @@ TORCHAO_NOINLINE void nvfp4_scaled_mm_1row_mt_vnni_vbmi(
 // Tier 3: Zen 4/5 & Sapphire Rapids+ AVX-512 BF16 + VNNI + VBMI
 // ----------------------------------------------------------------------------
 
+#if defined(TORCHAO_NVFP4_ENABLE_AVX512_BF16)
+
 #if defined(__clang__)
 #pragma clang attribute pop
 #pragma clang attribute push(                                                              \
@@ -1350,18 +1385,20 @@ nvfp4_linear_1row_mt_bf16_vbmi(const LinearParams &p, const uint16_t *x_eo_base,
   }
 }
 
+#endif // TORCHAO_NVFP4_ENABLE_AVX512_BF16
+
 // ----------------------------------------------------------------------------
-// Shared Outer Tile Drivers (no-avx512f, runtime dispatch to leaf tiers)
+// Shared Outer Tile Drivers (no-avx, runtime dispatch to leaf tiers)
 // ----------------------------------------------------------------------------
 
 #if defined(__clang__)
 #pragma clang attribute pop
-#pragma clang attribute push(__attribute__((target("no-avx512f"))),            \
+#pragma clang attribute push(__attribute__((target("no-avx,no-fma,no-f16c"))), \
                              apply_to = function)
 #elif defined(__GNUC__)
 #pragma GCC pop_options
 #pragma GCC push_options
-#pragma GCC target("no-avx512f")
+#pragma GCC target("no-avx,no-fma,no-f16c")
 #endif
 
 template <typename RangeFn>
@@ -1370,7 +1407,9 @@ TORCHAO_NO_AVX512 void run_m_rows(int64_t m_len, int64_t K, int64_t par_thresh,
   if (m_len == 1 || m_len * K <= par_thresh) {
     fn(0, m_len);
   } else {
-    at::parallel_for(0, m_len, 1, [&](int64_t mb, int64_t me) { fn(mb, me); });
+    at::parallel_for(0, m_len, 1, [&](int64_t m_begin, int64_t m_end) {
+      fn(m_begin, m_end);
+    });
   }
 }
 
@@ -1378,10 +1417,10 @@ template <typename Run8Fn, typename Run1MtFn>
 TORCHAO_NO_AVX512 void
 run_avx512_ntile_range(void *out_ptr, at::ScalarType out_dtype, int64_t N,
                        int64_t m_blk, int64_t m_len, int64_t n_tile,
-                       const Epilogue &ep, bool has_8row, int64_t tb,
-                       int64_t te, const Run8Fn &run_8row_mt1,
+                       const Epilogue &ep, bool has_8row, int64_t tile_begin,
+                       int64_t tile_end, const Run8Fn &run_8row_mt1,
                        const Run1MtFn &run_1row_mt) {
-  for (int64_t tile = tb; tile < te; ++tile) {
+  for (int64_t tile = tile_begin; tile < tile_end; ++tile) {
     const int64_t n0 = tile * n_tile, n1 = std::min(N, n0 + n_tile);
     if (has_8row && m_len == 1) {
       int64_t n = n0;
@@ -1423,154 +1462,291 @@ run_avx512_ntile_range(void *out_ptr, at::ScalarType out_dtype, int64_t N,
   }
 }
 
+TORCHAO_NO_AVX512_INLINE inline int64_t select_n_tile(int64_t N,
+                                                      int64_t n_threads) {
+  return (N >= 32 * std::max<int64_t>(1, n_threads)) ? 32 : 8;
+}
+
 template <typename Run8Fn, typename Run1MtFn>
 TORCHAO_NO_AVX512 void
 run_avx512_ntiles(void *out_ptr, at::ScalarType out_dtype, int64_t N,
-                  int64_t m_blk, int64_t m_len, const Epilogue &ep,
-                  bool has_8row, const Run8Fn &run_8row_mt1,
+                  int64_t m_blk, int64_t m_len, int64_t n_tile,
+                  const Epilogue &ep, bool has_8row, const Run8Fn &run_8row_mt1,
                   const Run1MtFn &run_1row_mt) {
-  const int64_t n_tile = (N >= 128) ? 32 : 8;
   const int64_t num_tiles = (N + n_tile - 1) / n_tile;
-  at::parallel_for(0, num_tiles, 1, [&](int64_t tb, int64_t te) {
+  at::parallel_for(0, num_tiles, 1, [&](int64_t tile_begin, int64_t tile_end) {
     run_avx512_ntile_range(out_ptr, out_dtype, N, m_blk, m_len, n_tile, ep,
-                           has_8row, tb, te, run_8row_mt1, run_1row_mt);
+                           has_8row, tile_begin, tile_end, run_8row_mt1,
+                           run_1row_mt);
   });
+}
+
+constexpr int64_t kParallelMChunk = 8;
+
+TORCHAO_NO_AVX512_INLINE inline bool should_use_m_parallel(int64_t M, int64_t K,
+                                                           int64_t num_n_tiles,
+                                                           int64_t n_threads) {
+  const int64_t num_m_chunks = (M + kParallelMChunk - 1) / kParallelMChunk;
+  return !at::in_parallel_region() && n_threads > 1 &&
+         num_n_tiles < n_threads && num_m_chunks > num_n_tiles &&
+         M * K >= 16384;
 }
 
 TORCHAO_NO_AVX512 void nvfp4_linear_avx512_impl(const LinearParams &p,
                                                 LinearSimdMode mode) {
   const bool use_bf16 = (mode == LinearSimdMode::kBf16Vbmi);
   const bool has_8row = (mode != LinearSimdMode::kF32Base);
-  const int64_t nb = p.K / kNvfp4BlockSize, nb_main = nb & ~int64_t(7);
-  const int64_t x_eo_stride = nb_main * 16;
-  constexpr int64_t kMaxMChunk = 64;
+  const int64_t num_blocks = p.K / kNvfp4BlockSize;
+  const int64_t num_main_blocks = num_blocks & ~int64_t(7);
+  const int64_t x_eo_stride = num_main_blocks * 16;
   const size_t elem_bytes = use_bf16 ? sizeof(uint16_t) : sizeof(float);
 
-  AlignedWorkspace<uint8_t, 32768> x_eo_ws(
+  const int64_t n_threads = at::get_num_threads();
+  const int64_t n_tile = select_n_tile(p.N, n_threads);
+  const int64_t num_n_tiles = (p.N + n_tile - 1) / n_tile;
+
+  auto pack_activations = [&](uint8_t *ws_data, int64_t m_blk, int64_t m_begin,
+                              int64_t m_end) {
+#if defined(TORCHAO_NVFP4_ENABLE_AVX512_BF16)
+    if (use_bf16) {
+      prepermute_act_bf16_range(static_cast<const uint16_t *>(p.x_ptr),
+                                reinterpret_cast<uint16_t *>(ws_data), m_blk,
+                                m_begin, m_end, p.K, num_main_blocks,
+                                x_eo_stride);
+      return;
+    }
+#endif
+    prepermute_act_f32_range(p.x_ptr, p.x_dtype,
+                             reinterpret_cast<float *>(ws_data), m_blk, m_begin,
+                             m_end, p.K, num_main_blocks, x_eo_stride);
+  };
+  auto run_chunk = [&](const uint8_t *ws_data, int64_t m_blk, int64_t m_len,
+                       bool parallel_n) {
+    auto run_8row = [&](int64_t n, float out8[8]) {
+#if defined(TORCHAO_NVFP4_ENABLE_AVX512_BF16)
+      if (use_bf16) {
+        nvfp4_linear_8row_mt1_bf16_vbmi(
+            p, reinterpret_cast<const uint16_t *>(ws_data), m_blk, n, out8);
+        return;
+      }
+#endif
+      nvfp4_linear_8row_mt1_f32_vbmi(
+          p, reinterpret_cast<const float *>(ws_data), m_blk, n, out8);
+    };
+    auto run_1row = [&](auto tag, int64_t m, int64_t n, float *res) {
+      constexpr int MT = decltype(tag)::value;
+#if defined(TORCHAO_NVFP4_ENABLE_AVX512_BF16)
+      if (use_bf16) {
+        nvfp4_linear_1row_mt_bf16_vbmi<MT>(
+            p, reinterpret_cast<const uint16_t *>(ws_data) + m * x_eo_stride,
+            x_eo_stride, m_blk + m, n, res);
+        return;
+      }
+#endif
+      nvfp4_linear_1row_mt_f32_base<MT>(
+          p, reinterpret_cast<const float *>(ws_data) + m * x_eo_stride,
+          x_eo_stride, m_blk + m, n, res);
+    };
+    if (parallel_n) {
+      run_avx512_ntiles(p.out_ptr, p.out_dtype, p.N, m_blk, m_len, n_tile, p.ep,
+                        has_8row, run_8row, run_1row);
+    } else {
+      run_avx512_ntile_range(p.out_ptr, p.out_dtype, p.N, m_blk, m_len, n_tile,
+                             p.ep, has_8row, 0, num_n_tiles, run_8row,
+                             run_1row);
+    }
+  };
+
+  if (should_use_m_parallel(p.M, p.K, num_n_tiles, n_threads)) {
+    const int64_t num_m_chunks = (p.M + kParallelMChunk - 1) / kParallelMChunk;
+    at::parallel_for(
+        0, num_m_chunks, 1, [&](int64_t chunk_begin, int64_t chunk_end) {
+          AlignedWorkspace<uint8_t, 32768, kSlotLinearAct> act_workspace(
+              static_cast<size_t>(kParallelMChunk) *
+              static_cast<size_t>(x_eo_stride) * elem_bytes);
+          for (int64_t chunk = chunk_begin; chunk < chunk_end; ++chunk) {
+            const int64_t m_blk = chunk * kParallelMChunk;
+            const int64_t m_len = std::min(kParallelMChunk, p.M - m_blk);
+            if (num_main_blocks > 0) {
+              pack_activations(act_workspace.data, m_blk, 0, m_len);
+            }
+            run_chunk(act_workspace.data, m_blk, m_len, /*parallel_n=*/false);
+          }
+        });
+    return;
+  }
+
+  constexpr int64_t kMaxMChunk = 64;
+  AlignedWorkspace<uint8_t, 32768, kSlotLinearAct> act_workspace(
       static_cast<size_t>(std::min(p.M, kMaxMChunk)) *
       static_cast<size_t>(x_eo_stride) * elem_bytes);
 
   for (int64_t m_blk = 0; m_blk < p.M; m_blk += kMaxMChunk) {
     const int64_t m_len = std::min(kMaxMChunk, p.M - m_blk);
-    if (nb_main > 0) {
-      run_m_rows(
-          m_len, p.K, use_bf16 ? 65536 : 32768, [&](int64_t mb, int64_t me) {
-            if (use_bf16) {
-              prepermute_act_bf16_range(
-                  static_cast<const uint16_t *>(p.x_ptr),
-                  reinterpret_cast<uint16_t *>(x_eo_ws.data), m_blk, mb, me,
-                  p.K, nb_main, x_eo_stride);
-            } else {
-              prepermute_act_f32_range(
-                  p.x_ptr, p.x_dtype, reinterpret_cast<float *>(x_eo_ws.data),
-                  m_blk, mb, me, p.K, nb_main, x_eo_stride);
-            }
-          });
+    if (num_main_blocks > 0) {
+      run_m_rows(m_len, p.K, use_bf16 ? 65536 : 32768,
+                 [&](int64_t m_begin, int64_t m_end) {
+                   pack_activations(act_workspace.data, m_blk, m_begin, m_end);
+                 });
     }
-    run_avx512_ntiles(
-        p.out_ptr, p.out_dtype, p.N, m_blk, m_len, p.ep, has_8row,
-        [&](int64_t n, float out8[8]) {
-          if (use_bf16) {
-            nvfp4_linear_8row_mt1_bf16_vbmi(
-                p, reinterpret_cast<const uint16_t *>(x_eo_ws.data), m_blk, n,
-                out8);
-          } else {
-            nvfp4_linear_8row_mt1_f32_vbmi(
-                p, reinterpret_cast<const float *>(x_eo_ws.data), m_blk, n,
-                out8);
-          }
-        },
-        [&](auto tag, int64_t m, int64_t n, float *res) {
-          constexpr int MT = decltype(tag)::value;
-          if (use_bf16) {
-            nvfp4_linear_1row_mt_bf16_vbmi<MT>(
-                p,
-                reinterpret_cast<const uint16_t *>(x_eo_ws.data) +
-                    m * x_eo_stride,
-                x_eo_stride, m_blk + m, n, res);
-          } else {
-            nvfp4_linear_1row_mt_f32_base<MT>(
-                p,
-                reinterpret_cast<const float *>(x_eo_ws.data) + m * x_eo_stride,
-                x_eo_stride, m_blk + m, n, res);
-          }
-        });
+    run_chunk(act_workspace.data, m_blk, m_len, /*parallel_n=*/true);
   }
 }
 
 TORCHAO_NO_AVX512 void nvfp4_scaled_mm_avx512_impl(const ScaledMmParams &p,
                                                    bool use_vnni_vbmi) {
-  const int64_t nb = p.K / kNvfp4BlockSize, nb_main = nb & ~int64_t(7);
-  const int64_t n_col_blocks = (nb + 3) / 4;
-  const int64_t q_stride = nb_main * 16, s_stride = nb_main * 2;
-  constexpr int64_t kMaxMChunk = 64;
-  const size_t m_cap = static_cast<size_t>(std::min(p.M, kMaxMChunk));
+  const int64_t num_blocks = p.K / kNvfp4BlockSize;
+  const int64_t num_main_blocks = num_blocks & ~int64_t(7);
+  const int64_t num_col_blocks = (num_blocks + 3) / 4;
+  const int64_t q_stride = num_main_blocks * 16;
+  const int64_t scale_stride = num_main_blocks * 2;
 
-  AlignedWorkspace<int8_t, 16384> q_ws(m_cap * static_cast<size_t>(q_stride));
-  AlignedWorkspace<int32_t, 2048> nb_ws(m_cap * static_cast<size_t>(s_stride));
-  AlignedWorkspace<float, 2048> da_ws(m_cap * static_cast<size_t>(s_stride));
-  const PackedActView act{q_ws.data, nb_ws.data, da_ws.data, q_stride,
-                          s_stride};
+  const int64_t n_threads = at::get_num_threads();
+  const int64_t n_tile = select_n_tile(p.N, n_threads);
+  const int64_t num_n_tiles = (p.N + n_tile - 1) / n_tile;
+
+  auto pack_activations = [&](const PackedActView &act, int64_t m_blk,
+                              int64_t m_begin, int64_t m_end) {
+    if (use_vnni_vbmi) {
+      unpack_act_nvfp4_range_vnni_vbmi(p, act, m_blk, m_begin, m_end,
+                                       num_blocks, num_main_blocks,
+                                       num_col_blocks);
+    } else {
+      unpack_act_nvfp4_range_base(p, act, m_blk, m_begin, m_end, num_blocks,
+                                  num_main_blocks, num_col_blocks);
+    }
+  };
+  auto run_chunk = [&](const PackedActView &act, int64_t m_blk, int64_t m_len,
+                       bool parallel_n) {
+    auto run_8row = [&](int64_t n, float out8[8]) {
+      nvfp4_scaled_mm_8row_mt1_vnni_vbmi(p, act, m_blk, n, out8);
+    };
+    auto run_1row = [&](auto tag, int64_t m, int64_t n, float *res) {
+      constexpr int MT = decltype(tag)::value;
+      if (use_vnni_vbmi) {
+        nvfp4_scaled_mm_1row_mt_vnni_vbmi<MT>(p, act, m, m_blk + m, n, res);
+      } else {
+        nvfp4_scaled_mm_1row_mt_base<MT>(p, act, m, m_blk + m, n, res);
+      }
+    };
+    if (parallel_n) {
+      run_avx512_ntiles(p.out_ptr, p.out_dtype, p.N, m_blk, m_len, n_tile, p.ep,
+                        use_vnni_vbmi, run_8row, run_1row);
+    } else {
+      run_avx512_ntile_range(p.out_ptr, p.out_dtype, p.N, m_blk, m_len, n_tile,
+                             p.ep, use_vnni_vbmi, 0, num_n_tiles, run_8row,
+                             run_1row);
+    }
+  };
+
+  if (should_use_m_parallel(p.M, p.K, num_n_tiles, n_threads)) {
+    const int64_t num_m_chunks = (p.M + kParallelMChunk - 1) / kParallelMChunk;
+    at::parallel_for(
+        0, num_m_chunks, 1, [&](int64_t chunk_begin, int64_t chunk_end) {
+          const size_t row_cap = static_cast<size_t>(kParallelMChunk);
+          AlignedWorkspace<int8_t, 16384, kSlotScaledActQ> act_q_ws(
+              row_cap * static_cast<size_t>(q_stride));
+          AlignedWorkspace<int32_t, 2048, kSlotScaledNegBias> neg_bias_ws(
+              row_cap * static_cast<size_t>(scale_stride));
+          AlignedWorkspace<float, 2048, kSlotScaledActScale> act_scale_ws(
+              row_cap * static_cast<size_t>(scale_stride));
+          const PackedActView act{act_q_ws.data, neg_bias_ws.data,
+                                  act_scale_ws.data, q_stride, scale_stride};
+          for (int64_t chunk = chunk_begin; chunk < chunk_end; ++chunk) {
+            const int64_t m_blk = chunk * kParallelMChunk;
+            const int64_t m_len = std::min(kParallelMChunk, p.M - m_blk);
+            if (num_main_blocks > 0) {
+              pack_activations(act, m_blk, 0, m_len);
+            }
+            run_chunk(act, m_blk, m_len, /*parallel_n=*/false);
+          }
+        });
+    return;
+  }
+
+  constexpr int64_t kMaxMChunk = 64;
+  const size_t row_cap = static_cast<size_t>(std::min(p.M, kMaxMChunk));
+  AlignedWorkspace<int8_t, 16384, kSlotScaledActQ> act_q_ws(
+      row_cap * static_cast<size_t>(q_stride));
+  AlignedWorkspace<int32_t, 2048, kSlotScaledNegBias> neg_bias_ws(
+      row_cap * static_cast<size_t>(scale_stride));
+  AlignedWorkspace<float, 2048, kSlotScaledActScale> act_scale_ws(
+      row_cap * static_cast<size_t>(scale_stride));
+  const PackedActView act{act_q_ws.data, neg_bias_ws.data, act_scale_ws.data,
+                          q_stride, scale_stride};
 
   for (int64_t m_blk = 0; m_blk < p.M; m_blk += kMaxMChunk) {
     const int64_t m_len = std::min(kMaxMChunk, p.M - m_blk);
-    if (nb_main > 0) {
-      run_m_rows(m_len, p.K, 65536, [&](int64_t mb, int64_t me) {
-        if (use_vnni_vbmi) {
-          unpack_act_nvfp4_range_vnni_vbmi(p, act, m_blk, mb, me, nb, nb_main,
-                                           n_col_blocks);
-        } else {
-          unpack_act_nvfp4_range_base(p, act, m_blk, mb, me, nb, nb_main,
-                                      n_col_blocks);
-        }
+    if (num_main_blocks > 0) {
+      run_m_rows(m_len, p.K, 65536, [&](int64_t m_begin, int64_t m_end) {
+        pack_activations(act, m_blk, m_begin, m_end);
       });
     }
-    run_avx512_ntiles(
-        p.out_ptr, p.out_dtype, p.N, m_blk, m_len, p.ep, use_vnni_vbmi,
-        [&](int64_t n, float out8[8]) {
-          nvfp4_scaled_mm_8row_mt1_vnni_vbmi(p, act, m_blk, n, out8);
-        },
-        [&](auto tag, int64_t m, int64_t n, float *res) {
-          constexpr int MT = decltype(tag)::value;
-          if (use_vnni_vbmi) {
-            nvfp4_scaled_mm_1row_mt_vnni_vbmi<MT>(p, act, m, m_blk + m, n, res);
-          } else {
-            nvfp4_scaled_mm_1row_mt_base<MT>(p, act, m, m_blk + m, n, res);
-          }
-        });
+    run_chunk(act, m_blk, m_len, /*parallel_n=*/true);
   }
 }
-
-#endif // TORCHAO_NVFP4_ENABLE_AVX512
 
 // ============================================================================
 // Top-Level ATen Op Entrypoints
 // ============================================================================
 
+enum class ForcedTier { kAuto, kScalar, kBase, kVbmi, kBf16 };
+
+TORCHAO_NO_AVX512 ForcedTier parse_forced_tier() {
+  const char *env = std::getenv("TORCHAO_NVFP4_FORCE_TIER");
+  if (env == nullptr || env[0] == '\0' || std::strcmp(env, "auto") == 0) {
+    return ForcedTier::kAuto;
+  }
+  if (std::strcmp(env, "scalar") == 0) {
+    return ForcedTier::kScalar;
+  }
+  ForcedTier tier = ForcedTier::kAuto;
+  if (std::strcmp(env, "base") == 0) {
+    tier = ForcedTier::kBase;
+  } else if (std::strcmp(env, "vbmi") == 0) {
+    tier = ForcedTier::kVbmi;
+  } else if (std::strcmp(env, "bf16") == 0) {
+    tier = ForcedTier::kBf16;
+  } else {
+    TORCH_CHECK(false, "TORCHAO_NVFP4_FORCE_TIER: unknown tier '", env,
+                "' (expected auto, scalar, base, vbmi, or bf16)");
+  }
+  const bool ok = cpu_has_avx512bw() &&
+                  (tier == ForcedTier::kBase || cpu_has_avx512_vnni_vbmi()) &&
+                  (tier != ForcedTier::kBf16 || cpu_has_avx512bf16());
+  TORCH_CHECK(ok, "TORCHAO_NVFP4_FORCE_TIER: tier '", env,
+              "' is not supported on this CPU");
+  return tier;
+}
+
 TORCHAO_NO_AVX512 void dispatch_nvfp4_linear(const LinearParams &p) {
-#if defined(TORCHAO_NVFP4_ENABLE_AVX512)
-  if (cpu_has_avx512bw()) {
-    const bool vnni_vbmi = cpu_has_avx512_vnni_vbmi();
-    LinearSimdMode mode = LinearSimdMode::kF32Base;
-    if (p.x_dtype == at::kBFloat16 && cpu_has_avx512bf16() && vnni_vbmi) {
-      mode = LinearSimdMode::kBf16Vbmi;
-    } else if (vnni_vbmi) {
-      mode = LinearSimdMode::kF32Vbmi;
-    }
+  const ForcedTier forced = parse_forced_tier();
+  if (forced != ForcedTier::kScalar && cpu_has_avx512bw()) {
+    const bool vnni_vbmi = (forced == ForcedTier::kAuto)
+                               ? cpu_has_avx512_vnni_vbmi()
+                               : (forced != ForcedTier::kBase);
+    const bool use_bf16 =
+        p.x_dtype == at::kBFloat16 && vnni_vbmi &&
+        ((forced == ForcedTier::kAuto && cpu_has_avx512bf16()) ||
+         forced == ForcedTier::kBf16);
+    const LinearSimdMode mode = use_bf16    ? LinearSimdMode::kBf16Vbmi
+                                : vnni_vbmi ? LinearSimdMode::kF32Vbmi
+                                            : LinearSimdMode::kF32Base;
     nvfp4_linear_avx512_impl(p, mode);
     return;
   }
-#endif
   nvfp4_linear_scalar_impl(p);
 }
 
 TORCHAO_NO_AVX512 void dispatch_nvfp4_scaled_mm(const ScaledMmParams &p) {
-#if defined(TORCHAO_NVFP4_ENABLE_AVX512)
-  if (cpu_has_avx512bw()) {
-    nvfp4_scaled_mm_avx512_impl(p, cpu_has_avx512_vnni_vbmi());
+  const ForcedTier forced = parse_forced_tier();
+  if (forced != ForcedTier::kScalar && cpu_has_avx512bw()) {
+    const bool vnni_vbmi = (forced == ForcedTier::kAuto)
+                               ? cpu_has_avx512_vnni_vbmi()
+                               : (forced != ForcedTier::kBase);
+    nvfp4_scaled_mm_avx512_impl(p, vnni_vbmi);
     return;
   }
-#endif
   nvfp4_scaled_mm_scalar_impl(p);
 }
 
@@ -1667,10 +1843,12 @@ TORCH_LIBRARY_IMPL(torchao, CPU, m) {
   m.impl("torchao::nvfp4_scaled_mm_cpu", &nvfp4_scaled_mm_cpu_impl);
 }
 
-#if defined(__clang__) && (defined(__x86_64__) || defined(_M_X64))
+#if defined(__clang__)
 #pragma clang attribute pop
-#elif defined(__GNUC__) && (defined(__x86_64__) || defined(_M_X64))
+#elif defined(__GNUC__)
 #pragma GCC pop_options
 #endif
 
 } // namespace torchao
+
+#endif // TORCHAO_NVFP4_ENABLE_AVX512
