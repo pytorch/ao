@@ -354,12 +354,9 @@ def _(func, types, args, kwargs):
     """Concatenate multiple Int4 quantized tensors
 
     For Int4Tensor, we need to concatenate qdata, scale, and zero_point tensors.
-    The concatenation behavior depends on the dimension and block_size configuration.
-
-    If the concatenation dimension is not the same as the packed dimension, then we can just concatenate the
-    qdata, scale and zero_point directly, note that scale and zero_point has reversed dimension order in 2D
-    If the concatention dimension is the same as block_size, we'll check that scales from all
-    tensors are equal and use the first scale
+    Note that scale and zero_point have shape (K/group_size, N) for 2D or
+    (B, K/group_size, N) for 3D, so the scale/zero_point concatenation dimension
+    is remapped relative to qdata.
     """
     tensors, dim = fill_defaults(args, 2, [[], 0])
     if not tensors:
@@ -386,38 +383,26 @@ def _(func, types, args, kwargs):
     # Concatenate the quantized data along the specified dimension
     cat_qdata = aten.cat.default(qdatas, dim=dim)
 
-    # if concatenation happens in the non-packed dimension, we need to concatenation
-    # scale and zero_point
-    if tensor_0.block_size[dim] == 1:
-        # For scale and zero_point, the concatenation dimension depends on the dimension
-        # Int4Tensor has scale and zero_point with shape (K/group_size, N) for 2D or (B, K/group_size, N) for 3D
-        if cat_qdata.ndim == 2:  # 2D case
-            sz_dim = (
-                1 - dim
-            )  # If concatenating dim 0 (N), use dim 1 for scale; if dim 1 (K), use dim 0
-        else:  # 3D case
-            assert cat_qdata.ndim == 3
-            if dim in [1, 2]:
-                sz_dim = 3 - dim
-            else:
-                sz_dim = dim
+    # For scale and zero_point, the concatenation dimension depends on the layout:
+    # Int4Tensor has scale and zero_point with shape (K/group_size, N) for 2D
+    # or (B, K/group_size, N) for 3D.
+    if cat_qdata.ndim == 2:  # 2D case
+        sz_dim = (
+            1 - dim
+        )  # If concatenating dim 0 (N), use dim 1 for scale; if dim 1 (K), use dim 0
+    else:  # 3D case
+        assert cat_qdata.ndim == 3
+        if dim in [1, 2]:
+            sz_dim = 3 - dim
+        else:
+            sz_dim = dim
 
-        cat_scale = aten.cat.default(scales, dim=sz_dim)
-        cat_zero_point = aten.cat.default(zero_points, dim=sz_dim)
+    cat_scale = aten.cat.default(scales, dim=sz_dim)
+    cat_zero_point = aten.cat.default(zero_points, dim=sz_dim)
 
-    else:
-        # if concatenation happens in the packed dimension, we just need to verify
-        # that all scale and zero_points match
-        for i in range(1, len(tensors)):
-            assert torch.equal(tensor_0.scale, tensors[i].scale)
-            assert torch.equal(tensor_0.zero_point, tensors[i].zero_point)
-        cat_scale = scales[0]
-        cat_zero_point = zero_points[0]
-
-    # Calculate new shape based on the concatenated qdata shape
-    new_shape = list(cat_qdata.shape)
-    new_shape[-1] *= 2
-    new_shape = list(new_shape)
+    # Calculate new shape from the input tensor shapes so packed/transposed dims stay exact
+    new_shape = list(tensor_0.shape)
+    new_shape[dim] = sum(t.shape[dim] for t in tensors)
 
     new = Int4Tensor(
         cat_qdata,
