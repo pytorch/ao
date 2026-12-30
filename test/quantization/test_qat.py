@@ -2609,6 +2609,30 @@ class TestQAT(TestCase):
         sqnr = compute_error(out, out_expected)
         self.assertGreater(sqnr, 16)
 
+    @parametrize("granularity", [PerTensor(), PerRow()])
+    def test_float8_fake_quantize_gradients(self, granularity: Granularity):
+        """
+        Test that small gradients pass straight through `Float8FakeQuantizer`
+        instead of being flushed to zero in fp8.
+        """
+        config = Float8FakeQuantizeConfig(torch.float8_e4m3fn, granularity)
+        torch.manual_seed(self.SEED)
+        x = (torch.randn(32, 64) * 0.02).requires_grad_()
+        grad = torch.randn(32, 64) * 0.01
+        Float8FakeQuantizer(config)(x).backward(grad)
+        torch.testing.assert_close(x.grad, grad)
+
+    def test_float8_fake_quantize_clipped_gradients(self):
+        """
+        Test that values clipped by `hp_value_ub` do not receive gradients.
+        """
+        config = Float8FakeQuantizeConfig(
+            torch.float8_e4m3fn, PerRow(), hp_value_ub=1.0
+        )
+        x = torch.tensor([[0.5, -0.25, 3.0, -3.0]], requires_grad=True)
+        Float8FakeQuantizer(config)(x).sum().backward()
+        torch.testing.assert_close(x.grad, torch.tensor([[1.0, 1.0, 0.0, 0.0]]))
+
     def test_fake_quantizer_enabled_attribute(self):
         """
         Test that `Int4WeightFakeQuantizer` and `Float8FakeQuantizer` initialize

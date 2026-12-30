@@ -19,6 +19,7 @@ from torchao.quantization.quant_primitives import (
     _DTYPE_TO_BIT_WIDTH,
     MappingType,
     _choose_scale_float8,
+    _ClampSTE,
     _dequantize_affine_float8,
     _fake_quantize_affine,
     _quantize_affine_float8,
@@ -87,16 +88,21 @@ class Float8FakeQuantizer(FakeQuantizerBase):
             return x
         original_dtype = x.dtype
         block_size = get_block_size(x.shape, self.config.granularity)
+        if self.config.hp_value_ub is not None:
+            # Values beyond the upper bound saturate and get no gradient
+            x = _ClampSTE.apply(x, -self.config.hp_value_ub, self.config.hp_value_ub)
         scale = _choose_scale_float8(
-            x,
+            x.detach(),
             block_size,
             self.config.dtype,
             hp_value_lb=self.config.hp_value_lb,
             hp_value_ub=self.config.hp_value_ub,
         )
-        q = _quantize_affine_float8(x, scale, self.config.dtype)
+        q = _quantize_affine_float8(x.detach(), scale, self.config.dtype)
         dq = _dequantize_affine_float8(q, scale, original_dtype)
-        return dq
+        # STE. Keep the fp8 tensor out of autograd, which would cast its gradient to
+        # unscaled fp8 and flush it to zero.
+        return x + (dq - x).detach()
 
 
 class Int4WeightFakeQuantizer(FakeQuantizerBase):
@@ -137,13 +143,14 @@ class Int4WeightFakeQuantizer(FakeQuantizerBase):
         # This simulates the numerics of mslk.quantize.triton.fp8_quantize.quantize_fp8_row
         per_row_block_size = get_block_size(w.shape, PerRow())
         fp8_scale = _choose_scale_float8(
-            w,
+            w.detach(),
             per_row_block_size,
             torch.float8_e4m3fn,
             hp_value_lb=1e-12,
         )
-        w_fp8 = _quantize_affine_float8(w, fp8_scale, torch.float8_e4m3fn)
+        w_fp8 = _quantize_affine_float8(w.detach(), fp8_scale, torch.float8_e4m3fn)
         w_fp8 = _dequantize_affine_float8(w_fp8, fp8_scale, w.dtype)
+        w_fp8 = w + (w_fp8 - w).detach()  # STE, see `Float8FakeQuantizer`
 
         # Now quantize to int4 per group
         # This simulates the numerics of mslk.quantize.shuffle.int4_row_quantize
