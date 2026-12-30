@@ -624,6 +624,7 @@ template <typename T, int group_size, int bits>
   // In this case we need to properly guard all our reads because there isn't
   // even 1 tile in the matrix
   if (out_vec_size < (num_simdgroups * results_per_simdgroup)) {
+    const int num_rows = min(results_per_simdgroup, out_vec_size - out_row);
     ws +=
         out_row * in_vec_size_w + simd_lid * packs_per_thread * bytes_per_pack;
     scales += out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
@@ -635,7 +636,7 @@ template <typename T, int group_size, int bits>
     for (; k < in_vec_size - block_size; k += block_size) {
       U sum = load_vector<T, U, values_per_thread, bits>(x, x_thread);
 
-      for (int row = 0; out_row + row < out_vec_size; row++) {
+      for (int row = 0; row < num_rows; row++) {
         auto wl = (constant uint8_t*)(ws + row * in_vec_size_w);
         constant T* sl = scales + row * in_vec_size_g;
         constant T* bl = biases + row * in_vec_size_g;
@@ -659,7 +660,7 @@ template <typename T, int group_size, int bits>
       U sum = load_vector_safe<T, U, values_per_thread, bits>(
           x, x_thread, remaining);
 
-      for (int row = 0; out_row + row < out_vec_size; row++) {
+      for (int row = 0; row < num_rows; row++) {
         auto wl = (constant uint8_t*)(ws + row * in_vec_size_w);
         constant T* sl = scales + row * in_vec_size_g;
         constant T* bl = biases + row * in_vec_size_g;
@@ -671,7 +672,7 @@ template <typename T, int group_size, int bits>
       }
     }
 
-    for (int row = 0; out_row + row < out_vec_size; row++) {
+    for (int row = 0; row < num_rows; row++) {
       result[row] = simd_sum(result[row]);
       if (simd_lid == 0) {
         y[row] = static_cast<T>(result[row]);
