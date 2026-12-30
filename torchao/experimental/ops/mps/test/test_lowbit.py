@@ -37,6 +37,9 @@ class TestLowBitQuantWeightsLinear(unittest.TestCase):
             (19, 8, 36, 256),
             # M = 1 and N % 4 != 0
             (1, 8, 3, 32),
+            (1, 8, 5, 32),
+            (1, 32, 6, 32),
+            (1, 640, 7, 32),
             (1, 8, 10, 32),
             (1, 640, 8198, 32),
         ]
