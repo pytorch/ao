@@ -10,7 +10,7 @@ from torch import Tensor
 from torch.serialization import add_safe_globals
 from torch.utils._python_dispatch import return_and_correct_aliasing
 
-from torchao.utils import TorchAOBaseTensor, torch_version_at_least
+from torchao.utils import TorchAOBaseTensor, fill_defaults, torch_version_at_least
 
 from .quant_utils import (
     create_dynamic_map,
@@ -150,9 +150,27 @@ class OptimState4bit(TorchAOBaseTensor):
     def dequantize(self, output_dtype=None):
         codes = torch.stack([self.codes >> 4, self.codes & 0b1111], dim=-1)  # unpack
         float_data = dequant_with_qmap(codes, self.qmap, self.scale)
+        # A column shard may end in a partially filled quantization block.
+        if float_data.numel() != self.numel():
+            float_data = float_data.flatten()[: self.numel()]
         if output_dtype is not None:
             float_data = float_data.to(output_dtype)
         return float_data.view(self._shape)
+
+    def _requantize_slice(self, values: Tensor):
+        # A non-leading slice can regroup values from different blocks. Repack
+        # it independently, padding only the last block if necessary.
+        blocks = max(1, (values.numel() + self.block_size - 1) // self.block_size)
+        out = OptimState4bit(
+            self.codes.new_empty(blocks * self.block_size // 2),
+            self.scale.new_empty(blocks),
+            self.qmap.clone(),
+            self.signed,
+            values.shape,
+            self.dtype,
+            self.second_moment_sr,
+        )
+        return out.copy_(values.contiguous())
 
     @classmethod
     def zeros(
@@ -203,6 +221,9 @@ def _(func, types, args, kwargs):
         # qmap should be the same, don't need to copy
 
     elif isinstance(dst, OptimState4bit):
+        padding = dst.codes.numel() * 2 - dst.numel()
+        if padding > 0:
+            src = torch.nn.functional.pad(src.reshape(-1), (0, padding))
         if dst.second_moment_sr == "dyn4_sqrt":
             blocks = src.view(-1, dst.block_size).float().clamp_min(0)
             scale = blocks.amax(-1, keepdim=True).clamp_min(1e-12)
@@ -309,38 +330,48 @@ def _(func, types, args, kwargs):
     )
 
 
+# Shard._split_tensor uses torch.chunk, which dispatches to aten.split.
+@OptimState4bit.implements(aten.split.Tensor)
+def _(func, types, args, kwargs):
+    x, size, dim = fill_defaults(args, 3, [0])
+    if dim not in (0, -x.ndim) or x.size(dim) == 0:
+        # Dequantize once for all the shards.
+        return [x._requantize_slice(v) for v in func(x.dequantize(), size, dim)]
+    if size <= 0:
+        raise ValueError("split size must be positive")
+    return [
+        aten.slice.Tensor(x, dim, start, start + size)
+        for start in range(0, x.size(dim), size)
+    ]
+
+
 # required by torch.distributed.checkpoint.load when world size changes i.e. re-sharding
 @OptimState4bit.implements(aten.slice.Tensor)
 def _(func, types, args, kwargs):
-    x, dim, start, end = args[:4]
-    step = args[4] if len(args) > 4 else 1
-
-    # input validation
-    if dim != 0:
-        raise ValueError("Only support aten.slice along the first dim")
+    x, dim, start, end, step = fill_defaults(args, 5, [0, None, None, 1])
     if step != 1:
         raise ValueError("Only support aten.slice with step=1")
 
+    start, end, _ = slice(start, end, step).indices(x.size(dim))
     block_size = x.block_size
-    stride = math.prod(x.shape[1:])
+    if dim not in (0, -x.ndim) or end <= start:
+        return x._requantize_slice(func(x.dequantize(), dim, start, end, step))
 
-    # for 1 increment in x along the first dim,
-    # (flattened) scale will increment by stride / block_size
-    if (start * stride) % block_size != 0 or (end * stride) % block_size != 0:
+    # Whole rows can be sliced losslessly if both flattened offsets are
+    # block-aligned. Each byte contains two consecutive 4-bit codes.
+    stride = math.prod(x.shape[1:])
+    begin = start * stride
+    # Include the storage padding when slicing to the logical end of a shard.
+    stop = x.codes.numel() * 2 if end == x.size(0) else end * stride
+    if begin % block_size != 0 or stop % block_size != 0:
         raise ValueError(
             f"Invalid start or end for shape={x.shape} and block_size={block_size}. "
             f"Make sure start and end align with block boundary. "
             f"Received start={start}, end={end}."
         )
-
-    # note that for 4-bit, we store .codes as flattened buffer
-    # divide by 2 since we store 2x 4-bit in 1x uint8
-    codes = x.codes[start * stride // 2 : end * stride // 2]
-    scale = x.scale[start * stride // block_size : end * stride // block_size]
-
-    # adjust the first dim
-    shape = (x.shape[0] * codes.numel() // x.codes.numel(),) + x.shape[1:]
-
+    codes = x.codes[begin // 2 : stop // 2]
+    scale = x.scale[begin // block_size : stop // block_size]
+    shape = (end - start,) + x.shape[1:]
     return OptimState4bit(
         codes, scale, x.qmap.clone(), x.signed, shape, x.dtype, x.second_moment_sr
     )

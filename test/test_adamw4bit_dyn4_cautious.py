@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 import pytest
 import torch
+from torch.distributed.tensor import Shard
 
 from torchao.optim import AdamW4bit
 from torchao.optim.subclass_4bit import (
@@ -157,3 +158,78 @@ def test_dyn4_optimizer_writeback(device, amsgrad):
     assert v.detach().view(-1).to(torch.bfloat16).second_moment_sr == "dyn4_sqrt"
     opt.step()
     assert torch.isfinite(p).all()
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize("mode", ["default", "dyn4_sqrt"])
+def test_block_aligned_shard_zero(device, mode):
+    # Rows are 1.5 blocks wide. Only even row boundaries are aligned.
+    state = OptimState4bit.zeros(
+        (16, 192),
+        signed=False,
+        block_size=128,
+        device=device,
+        dtype=torch.bfloat16,
+        second_moment_sr=mode,
+    )
+    state.copy_(torch.rand(state.shape, device=device))
+    shards, _ = Shard(0)._split_tensor(state, 2)
+    for attr in ("codes", "scale"):
+        assert torch.equal(
+            torch.cat([getattr(s, attr) for s in shards]), getattr(state, attr)
+        )
+    for shard in shards:
+        assert shard.dtype == state.dtype
+        assert shard.block_size == 128
+        assert shard.second_moment_sr == mode
+        assert torch.equal(shard.qmap, state.qmap)
+    assert torch.equal(torch.cat([s.dequantize() for s in shards]), state.dequantize())
+    assert torch.equal(state[-8:].codes, shards[1].codes)
+    with pytest.raises(ValueError, match="block boundary"):
+        state[1:3]
+    with pytest.raises(ValueError, match="step=1"):
+        state[::2]
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+def test_nonleading_shard_requantizes(device):
+    state = OptimState4bit.zeros((16, 192), signed=False, device=device)
+    state.copy_(torch.rand(state.shape, device=device))
+    original = state.dequantize()
+    shards, _ = Shard(1)._split_tensor(state, 2)
+    for shard, values in zip(shards, original.chunk(2, dim=1)):
+        expected = OptimState4bit.zeros(values.shape, signed=False, device=device)
+        expected.copy_(values.contiguous())
+        assert torch.equal(shard.codes, expected.codes)
+        assert torch.equal(shard.scale, expected.scale)
+        # The unsigned linear map floors at 1/16 of the new block maximum.
+        assert (shard.dequantize() - values).abs().max() <= values.max() / 16 + 1e-7
+
+    # Repacking an incomplete final block must not expose padding.
+    partial = state[:, 1:8]
+    assert partial.block_size == 128
+    assert partial.shape == (16, 7)
+    assert torch.equal(partial[:].codes, partial.codes)
+    torch.testing.assert_close(
+        partial.dequantize(), original[:, 1:8], atol=1 / 16, rtol=0
+    )
+    assert torch.equal(original, state.dequantize())
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+def test_dyn4_column_slice(device):
+    state = OptimState4bit.zeros(
+        (8, 128), signed=False, device=device, second_moment_sr="dyn4_sqrt"
+    )
+    state.copy_(torch.rand(state.shape, device=device))
+    values = state.dequantize()[:, 9:73]
+    shard = state[:, 9:73]
+    assert shard.second_moment_sr == "dyn4_sqrt"
+    # Any draw must stay within the two adjacent levels of the new block.
+    scale = values.reshape(-1, 128).amax(1, keepdim=True)
+    levels = state.qmap * scale
+    indices = torch.searchsorted(levels, values.reshape(-1, 128).contiguous())
+    lower = levels.gather(1, (indices - 1).clamp_min(0))
+    upper = levels.gather(1, indices)
+    result = shard.dequantize().view_as(lower)
+    assert ((result == lower) | (result == upper)).all()
