@@ -7,6 +7,11 @@ import pytest
 import torch
 
 from torchao.optim import AdamW4bit
+from torchao.optim.subclass_4bit import (
+    OptimState4bit,
+    _quantize_dyn4_sqrt,
+    get_qmap_dyn4,
+)
 from torchao.utils import get_available_devices
 
 
@@ -49,3 +54,106 @@ def test_cautious_2d_only(device):
             decayed = old * (1 - 0.01 * 0.1)
             expected = decayed + (ref - decayed) * (p.grad > 0) * 4
             torch.testing.assert_close(p, expected, atol=1e-6, rtol=0)
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+def test_default_off(device):
+    p = torch.ones(64, 128, device=device)
+    q = p.clone()
+    default = AdamW4bit([p])
+    explicit = AdamW4bit([q], cautious_2d_only=False, second_moment_sr="default")
+    for sign in (1, -1, 1):
+        p.grad = q.grad = (
+            torch.linspace(-1, 1, p.numel(), device=device).view_as(p) * sign
+        )
+        default.step()
+        explicit.step()
+        assert torch.equal(p, q)
+        for name in ("exp_avg", "exp_avg_sq"):
+            a, b = default.state[p][name], explicit.state[q][name]
+            for attr in ("codes", "scale", "qmap"):
+                assert torch.equal(getattr(a, attr), getattr(b, attr))
+    assert torch.equal(
+        default.state[p]["exp_avg_sq"].qmap, torch.arange(1, 17, device=device) / 16
+    )
+
+
+def test_invalid_second_moment_sr():
+    with pytest.raises(ValueError, match="second_moment_sr"):
+        AdamW4bit([torch.ones(1)], second_moment_sr="sqrt")
+    with pytest.raises(ValueError, match="second_moment_sr"):
+        OptimState4bit.zeros(128, signed=False, second_moment_sr="sqrt")
+    with pytest.raises(ValueError, match="unsigned"):
+        OptimState4bit.zeros(128, signed=True, second_moment_sr="dyn4_sqrt")
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+def test_dyn4_sqrt_endpoints(device):
+    state = OptimState4bit.zeros(
+        (32, 128), signed=False, device=device, second_moment_sr="dyn4_sqrt"
+    )
+    scale = torch.logspace(-6, 3, 32, device=device)[:, None]
+    values = state.qmap.repeat(8) * scale
+    expected = (
+        torch.arange(16, device=device, dtype=torch.uint8).repeat(8).expand_as(values)
+    )
+    # Includes the saturated maximum where the interval collapses.
+    for quantize in (
+        _quantize_dyn4_sqrt,
+        torch.compile(_quantize_dyn4_sqrt, fullgraph=True),
+    ):
+        actual = quantize(values, state.qmap, scale, torch.zeros_like(values))
+        assert torch.equal(actual, expected)
+    state.copy_(values)
+    result = state.dequantize()
+    assert torch.isfinite(result).all()
+    assert torch.equal(result, values)
+    state.copy_(torch.zeros_like(values))
+    assert not state.codes.any()
+    assert not state.dequantize().any()
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+def test_dyn4_sqrt_unbiased(device):
+    qmap = torch.tensor(get_qmap_dyn4(), device=device)
+    left, right = qmap[:-1].sqrt(), qmap[1:].sqrt()
+    target = torch.lerp(left, right, torch.linspace(0.1, 0.9, 15, device=device))
+    draws = torch.rand(
+        32768,
+        15,
+        device=device,
+        generator=torch.Generator(device=device).manual_seed(5261),
+    )
+    values = target.square().expand_as(draws)
+    codes = _quantize_dyn4_sqrt(values, qmap, torch.ones((), device=device), draws)
+    lo = torch.arange(15, device=device)
+    assert ((codes == lo) | (codes == lo + 1)).all()
+    # Compare in units of each sqrt interval. The largest standard error
+    # of the sample mean is 0.5 / sqrt(32768) < 0.003 intervals.
+    mean = qmap[codes.long()].sqrt().mean(0)
+    assert ((mean - target).abs() < 0.02 * (right - left)).all()
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize("amsgrad", [False, True])
+def test_dyn4_optimizer_writeback(device, amsgrad):
+    p = torch.ones(64, 128, device=device)
+    opt = AdamW4bit(
+        [p], second_moment_sr="dyn4_sqrt", cautious_2d_only=True, amsgrad=amsgrad
+    )
+    p.grad = torch.full_like(p, 0.5)
+    p.grad[:, 0] = 1
+    opt.step()
+    state = opt.state[p]
+    assert state["exp_avg"].signed
+    assert state["exp_avg"].second_moment_sr == "default"
+    v = state["exp_avg_sq"]
+    if amsgrad:
+        assert state["max_exp_avg_sq"].second_moment_sr == "dyn4_sqrt"
+    assert v.second_moment_sr == "dyn4_sqrt"
+    assert torch.equal(v.qmap, torch.tensor(get_qmap_dyn4(), device=device))
+    # With a normalized second moment of 0.25 both neighboring levels occur.
+    assert set((v.codes & 15).unique().tolist()) == {7, 8}
+    assert v.detach().view(-1).to(torch.bfloat16).second_moment_sr == "dyn4_sqrt"
+    opt.step()
+    assert torch.isfinite(p).all()

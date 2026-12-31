@@ -41,7 +41,39 @@ def get_qmap_unsigned():
     return tuple(torch.linspace(0, 1, 17, device="cpu")[1:].tolist())  # no zero
 
 
+@lru_cache(maxsize=1)
+def get_qmap_dyn4():
+    return tuple(create_dynamic_map(False, 3, 4))
+
+
+def _validate_second_moment_sr(mode: str) -> None:
+    if mode not in ("default", "dyn4_sqrt"):
+        raise ValueError(
+            f"second_moment_sr must be 'default' or 'dyn4_sqrt', got {mode!r}"
+        )
+
+
+def _quantize_dyn4_sqrt(
+    values: Tensor, qmap: Tensor, scale: Tensor, u: Tensor
+) -> Tensor:
+    """Round nonnegative blocks stochastically in sqrt space, without division."""
+    # Compare in the original units, so an exact dequantized value always
+    # lands on its own code even if the random draw is exactly zero.
+    lo = torch.zeros_like(values, dtype=torch.int32)
+    for offset in (8, 4, 2, 1):
+        mid = lo + offset
+        lo = torch.where(values >= qmap[mid] * scale, mid, lo)
+    hi = (lo + 1).clamp_max(15)
+    d_l = (qmap[lo] * scale).sqrt()
+    d_r = (qmap[hi] * scale).sqrt()
+    # Multiplying through by the interval width avoids a reciprocal.
+    round_up = (d_r > d_l) & (values.sqrt() - d_l > u * (d_r - d_l))
+    return torch.where(round_up, hi, lo).to(torch.uint8)
+
+
 class OptimState4bit(TorchAOBaseTensor):
+    # Older pickled states have no rounding metadata.
+    second_moment_sr = "default"
     tensor_attrs = ["codes", "scale", "qmap"]
 
     # dtype only acts as an appearance dtype to work with the rest of PyTorch
@@ -54,6 +86,7 @@ class OptimState4bit(TorchAOBaseTensor):
         signed: bool,
         shape,
         dtype: torch.dtype | None = None,
+        second_moment_sr: str = "default",
     ):
         return Tensor._make_wrapper_subclass(
             cls, shape, device=codes.device, dtype=dtype
@@ -67,6 +100,7 @@ class OptimState4bit(TorchAOBaseTensor):
         signed: bool,
         shape,
         dtype: torch.dtype | None = None,
+        second_moment_sr: str = "default",
     ):
         """Create quantized 4-bit optimizer state as proposed in https://arxiv.org/abs/2309.01507
 
@@ -76,6 +110,7 @@ class OptimState4bit(TorchAOBaseTensor):
             qmap: lookup table that maps between quantized value (code) and float value.
             signed: whether the tensor is signed or unsigned.
             shape: shape of original float tensor.
+            second_moment_sr: use "dyn4_sqrt" for unsigned Dyn4 rounding in sqrt space.
 
         NOTE: To get block-wise scale, the original float tensor is first reshape to (-1, block_size).
         Thus, the last dimension of the original float tensor is not necessarily divisible by block size.
@@ -86,6 +121,11 @@ class OptimState4bit(TorchAOBaseTensor):
         assert codes.ndim == 1  # flattened buffer
         assert scale.ndim == 1
         assert qmap.dtype is torch.float32
+        if second_moment_sr != "default":
+            _validate_second_moment_sr(second_moment_sr)
+            if signed:
+                raise ValueError("dyn4_sqrt requires an unsigned second moment")
+            self.second_moment_sr = second_moment_sr
         self.codes = codes
         self.scale = scale
         self.qmap = qmap
@@ -94,7 +134,10 @@ class OptimState4bit(TorchAOBaseTensor):
         self.block_size = codes.numel() * 2 // scale.numel()
 
     def __tensor_flatten__(self):
-        return self.tensor_attrs, [self.signed, self._shape, self.dtype]
+        attrs = [self.signed, self._shape, self.dtype]
+        if self.second_moment_sr != "default":
+            attrs.append(self.second_moment_sr)
+        return self.tensor_attrs, attrs
 
     @classmethod
     def __tensor_unflatten__(
@@ -119,15 +162,19 @@ class OptimState4bit(TorchAOBaseTensor):
         block_size: int = 128,
         device: torch.types.Device = None,
         dtype: torch.dtype | None = None,
+        second_moment_sr: str = "default",
     ):
         shape = (shape,) if isinstance(shape, int) else shape
         n_elems = math.prod(shape)
 
         codes = torch.zeros(n_elems // 2, dtype=torch.uint8, device=device)
         scale = torch.zeros(n_elems // block_size, device=device)
-        qmap_list = get_qmap_signed() if signed else get_qmap_unsigned()
+        if second_moment_sr == "dyn4_sqrt":
+            qmap_list = get_qmap_dyn4()
+        else:
+            qmap_list = get_qmap_signed() if signed else get_qmap_unsigned()
         qmap = torch.tensor(qmap_list, dtype=torch.float32, device=device)
-        return cls(codes, scale, qmap, signed, shape, dtype=dtype)
+        return cls(codes, scale, qmap, signed, shape, dtype, second_moment_sr)
 
     def __repr__(self):
         return (
@@ -148,13 +195,24 @@ def _(func, types, args, kwargs):
             and dst.block_size == src.block_size
             and dst._shape == src._shape
         )
+        if dst.second_moment_sr != src.second_moment_sr:
+            # The unsigned codebooks differ. Packed codes are not interchangeable.
+            return dst.copy_(src.dequantize())
         dst.codes.copy_(src.codes)
         dst.scale.copy_(src.scale)
         # qmap should be the same, don't need to copy
 
     elif isinstance(dst, OptimState4bit):
-        scaled_src, scale = scale_tensor(src.view(-1), dst.block_size)
-        codes = quantize_4bit_with_qmap(scaled_src, dst.qmap)
+        if dst.second_moment_sr == "dyn4_sqrt":
+            blocks = src.view(-1, dst.block_size).float().clamp_min(0)
+            scale = blocks.amax(-1, keepdim=True).clamp_min(1e-12)
+            codes = _quantize_dyn4_sqrt(
+                blocks, dst.qmap, scale, torch.rand_like(blocks)
+            ).flatten()
+            scale = scale.flatten()
+        else:
+            scaled_src, scale = scale_tensor(src.view(-1), dst.block_size)
+            codes = quantize_4bit_with_qmap(scaled_src, dst.qmap)
         dst.codes.copy_((codes[::2] << 4) | codes[1::2])  # packing
         dst.scale.copy_(scale)
 
@@ -176,11 +234,13 @@ def _(func, types, args, kwargs):
         args[0].signed,
         args[0].shape,
         dtype=dtype,
+        second_moment_sr=args[0].second_moment_sr,
     )
     return return_and_correct_aliasing(func, args, kwargs, out)
 
 
-@OptimState4bit.implements(aten.lerp.Scalar)
+# AMSGrad also reads a quantized running maximum of the second moment.
+@OptimState4bit.implements([aten.lerp.Scalar, aten.maximum.default])
 def _(func, types, args, kwargs):
     args = [x.dequantize() if isinstance(x, OptimState4bit) else x for x in args]
     return func(*args, **kwargs)
@@ -192,13 +252,15 @@ def _(func, types, args, kwargs):
     x, shape = args
 
     if tuple(x.shape) == tuple(shape):
-        return OptimState4bit(x.codes, x.scale, x.qmap, x.signed, x._shape)
-
-    if len(shape) == 1 and shape[0] == -1:
-        return OptimState4bit(x.codes, x.scale, x.qmap, x.signed, (x.numel(),))
-
-    raise ValueError(
-        f"{x.__class__.__name__} only supports .view() with same shape or shape=[-1]"
+        shape = x._shape
+    elif len(shape) == 1 and shape[0] == -1:
+        shape = (x.numel(),)
+    else:
+        raise ValueError(
+            f"{x.__class__.__name__} only supports .view() with same shape or shape=[-1]"
+        )
+    return OptimState4bit(
+        x.codes, x.scale, x.qmap, x.signed, shape, x.dtype, x.second_moment_sr
     )
 
 
@@ -230,7 +292,9 @@ def _(func, types, args, kwargs):
     shape = (x._shape[0] * codes.numel() // x.codes.numel(),) + x._shape[1:]
 
     # assume tensors from all ranks have the same signedness
-    return OptimState4bit(codes, scale, x.qmap.clone(), x.signed, shape)
+    return OptimState4bit(
+        codes, scale, x.qmap.clone(), x.signed, shape, x.dtype, x.second_moment_sr
+    )
 
 
 # required by torch.distributed.checkpoint.save
@@ -277,7 +341,9 @@ def _(func, types, args, kwargs):
     # adjust the first dim
     shape = (x.shape[0] * codes.numel() // x.codes.numel(),) + x.shape[1:]
 
-    return OptimState4bit(codes, scale, x.qmap.clone(), x.signed, shape)
+    return OptimState4bit(
+        codes, scale, x.qmap.clone(), x.signed, shape, x.dtype, x.second_moment_sr
+    )
 
 
 add_safe_globals([OptimState4bit])

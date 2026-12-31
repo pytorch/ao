@@ -11,7 +11,7 @@ from torch.distributed._tensor import DTensor
 from torch.optim import Optimizer
 
 from .quant_utils import _fp32_to_bf16_sr
-from .subclass_4bit import OptimState4bit
+from .subclass_4bit import OptimState4bit, _validate_second_moment_sr
 from .subclass_8bit import OptimState8bit
 from .subclass_fp8 import OptimStateFp8
 
@@ -367,6 +367,7 @@ class AdamW4bit(_AdamBase):
         block_size=128,
         bf16_stochastic_round=False,
         cautious_2d_only: bool = False,
+        second_moment_sr: str = "default",
     ) -> None:
         """AdamW with 4-bit optimizer states for large, block-aligned parameters.
 
@@ -375,7 +376,13 @@ class AdamW4bit(_AdamBase):
         parameters with at least two dimensions. Mark exempt parameter groups
         with ``is_embedding``, ``is_router``, ``is_gate``, or ``cautious_exempt``.
         Weight decay and moment accumulation are unaffected.
+
+        ``second_moment_sr="dyn4_sqrt"`` rounds quantized second moments
+        stochastically between adjacent Dyn4 levels in square-root space.
+        The default uses deterministic rounding with the unsigned linear map.
         """
+        _validate_second_moment_sr(second_moment_sr)
+        self.second_moment_sr = second_moment_sr
         super().__init__(
             params,
             lr,
@@ -390,10 +397,14 @@ class AdamW4bit(_AdamBase):
         )
         torch._C._log_api_usage_once("torchao.optim.AdamW4bit")
 
-    @staticmethod
-    def _subclass_zeros(p: Tensor, signed: bool, block_size: int):
+    def _subclass_zeros(self, p: Tensor, signed: bool, block_size: int):
         return OptimState4bit.zeros(
-            p.shape, signed, block_size, p.device, dtype=p.dtype
+            p.shape,
+            signed,
+            block_size,
+            p.device,
+            dtype=p.dtype,
+            second_moment_sr="default" if signed else self.second_moment_sr,
         )
 
 
