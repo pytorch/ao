@@ -11,7 +11,7 @@ from torch.distributed._tensor import DTensor
 from torch.optim import Optimizer
 
 from .quant_utils import _fp32_to_bf16_sr
-from .subclass_4bit import OptimState4bit
+from .subclass_4bit import OptimState4bit, _validate_second_moment_sr
 from .subclass_8bit import OptimState8bit
 from .subclass_fp8 import OptimStateFp8
 
@@ -29,6 +29,7 @@ class _AdamBase(Optimizer):
         block_size,
         bf16_stochastic_round,
         is_adamw,
+        cautious_2d_only=False,
     ) -> None:
         if not 0.0 <= lr:
             raise ValueError("Invalid learning rate: {}".format(lr))
@@ -49,6 +50,7 @@ class _AdamBase(Optimizer):
         self.block_size = block_size
         self.bf16_stochastic_round = bf16_stochastic_round
         self.is_adamw = is_adamw
+        self.cautious_2d_only = cautious_2d_only
 
     def add_param_group(self, param_group: dict) -> None:
         super().add_param_group(param_group)
@@ -109,6 +111,12 @@ class _AdamBase(Optimizer):
         # thus, it is safe to disable cache limit without the risk of always re-compiling.
         with torch._dynamo.utils.disable_cache_limit():
             for group in self.param_groups:
+                cautious = self.cautious_2d_only and not (
+                    group.get("is_embedding", False)
+                    or group.get("is_router", False)
+                    or group.get("is_gate", False)
+                    or group.get("cautious_exempt", False)
+                )
                 for p in group["params"]:
                     if p.grad is None:
                         continue
@@ -153,6 +161,7 @@ class _AdamBase(Optimizer):
                         group["eps"],
                         self.is_adamw,
                         self.bf16_stochastic_round and p.dtype is torch.bfloat16,
+                        cautious and p.ndim >= 2,
                     )
 
         return loss
@@ -174,6 +183,7 @@ def single_param_adam(
     eps: float,
     IS_ADAMW: bool,
     BF16_STOCHASTIC_ROUND: bool,
+    CAUTIOUS: bool = False,
 ):
     # compute in FP32 for accurate calculations
     p_f32 = p.float()
@@ -201,7 +211,12 @@ def single_param_adam(
     else:
         denom = (exp_avg_sq_f32.sqrt() / bias_correction2.sqrt()) + eps
 
-    p_f32 = p_f32 - lr * (exp_avg_f32 / bias_correction1) / denom
+    update = lr * (exp_avg_f32 / bias_correction1) / denom
+    if CAUTIOUS:
+        # Normalize over the parameter. An empty mask leaves only weight decay.
+        mask = (update * grad_f32 > 0).float()
+        update = update * mask * (mask.numel() / mask.sum().clamp_min(1))
+    p_f32 = p_f32 - update
 
     if BF16_STOCHASTIC_ROUND:
         p.copy_(_fp32_to_bf16_sr(p_f32))
@@ -351,7 +366,23 @@ class AdamW4bit(_AdamBase):
         *,
         block_size=128,
         bf16_stochastic_round=False,
+        cautious_2d_only: bool = False,
+        second_moment_sr: str = "default",
     ) -> None:
+        """AdamW with 4-bit optimizer states for large, block-aligned parameters.
+
+        With ``cautious_2d_only=True``, keep only updates that agree in sign
+        with the gradient and normalize by the active fraction. This applies to
+        parameters with at least two dimensions. Mark exempt parameter groups
+        with ``is_embedding``, ``is_router``, ``is_gate``, or ``cautious_exempt``.
+        Weight decay and moment accumulation are unaffected.
+
+        ``second_moment_sr="dyn4_sqrt"`` rounds quantized second moments
+        stochastically between adjacent Dyn4 levels in square-root space.
+        The default uses deterministic rounding with the unsigned linear map.
+        """
+        _validate_second_moment_sr(second_moment_sr)
+        self.second_moment_sr = second_moment_sr
         super().__init__(
             params,
             lr,
@@ -362,13 +393,18 @@ class AdamW4bit(_AdamBase):
             block_size=block_size,
             bf16_stochastic_round=bf16_stochastic_round,
             is_adamw=True,
+            cautious_2d_only=cautious_2d_only,
         )
         torch._C._log_api_usage_once("torchao.optim.AdamW4bit")
 
-    @staticmethod
-    def _subclass_zeros(p: Tensor, signed: bool, block_size: int):
+    def _subclass_zeros(self, p: Tensor, signed: bool, block_size: int):
         return OptimState4bit.zeros(
-            p.shape, signed, block_size, p.device, dtype=p.dtype
+            p.shape,
+            signed,
+            block_size,
+            p.device,
+            dtype=p.dtype,
+            second_moment_sr="default" if signed else self.second_moment_sr,
         )
 
 
