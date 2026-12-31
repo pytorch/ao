@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD 3-Clause license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
 from typing import Iterable, Optional, Tuple, Union
 
 import torch
@@ -40,17 +41,42 @@ def amax_to_scale(
         float8_dtype: The float8 dtype.
         round_scales_to_power_of_2: if true, round scaling factor down to the nearest power of 2.
     """
+    if float8_dtype not in FP8_TYPES:
+        raise ValueError(f"Unsupported float8_dtype: {float8_dtype}")
+    if round_scales_to_power_of_2:
+        return _amax_to_power_of_2_scale(amax, float8_dtype)
     # torch.compile and eager show different numerics for 1.0 / float32,
     # upcast to float64 to ensure same numeric between compile and eager
     amax = amax.to(torch.float64)
-    if float8_dtype in FP8_TYPES:
-        res = torch.finfo(float8_dtype).max / torch.clamp(amax, min=EPS)
-        res = res.to(torch.float32)
-    else:
-        raise ValueError(f"Unsupported float8_dtype: {float8_dtype}")
-    if round_scales_to_power_of_2:
-        res = _round_scale_down_to_power_of_2(res)
+    res = torch.finfo(float8_dtype).max / torch.clamp(amax, min=EPS)
+    res = res.to(torch.float32)
     return res
+
+
+def _amax_to_power_of_2_scale(
+    amax: torch.Tensor, float8_dtype: torch.dtype
+) -> torch.Tensor:
+    """Returns ``2 ** floor(log2(max_fp8 / amax))`` as a float32 tensor.
+
+    With ``amax = m * 2**e`` and ``max_fp8 = M * 2**E`` (``torch.frexp``,
+    mantissas in [0.5, 1)), ``max_fp8 / amax = (M / m) * 2**(E - e)`` with
+    ``M / m`` in (0.5, 2), so the exponent of the scale is
+    ``E - e - (m > M)``. This needs no division and no float64: Inductor
+    fuses the scale into the float8 cast kernels, where float64 math is slow
+    on GPUs with low FP64 throughput, and float32 division is not
+    correctly rounded in Triton. The result is exact, so eager and
+    torch.compile produce bit-identical scales.
+    """
+    amax = torch.clamp(amax.to(torch.float32), min=EPS)
+    max_mantissa, max_exponent = math.frexp(torch.finfo(float8_dtype).max)
+    mantissa, exponent = torch.frexp(amax)
+    scale_exponent = max_exponent - exponent - (mantissa > max_mantissa).to(torch.int32)
+    # build 2**scale_exponent from its bits; it is always a normal float32
+    # because EPS <= amax <= float32 max and 240 <= max_fp8 <= 57344
+    scale = ((scale_exponent + 127) << 23).view(torch.float32)
+    # keep the float64 path's results for non-finite amax: inf -> 0, nan -> nan
+    scale = torch.where(torch.isinf(amax), torch.zeros_like(scale), scale)
+    return torch.where(torch.isnan(amax), amax, scale)
 
 
 @torch.no_grad()
