@@ -24,9 +24,10 @@ from torchao.prototype.mx_formats.kernels import pack_uint4
 from torchao.prototype.mx_formats.mx_tensor import (
     MXTensor,
     ScaleCalculationMode,
+    _compute_e8m0_scale,
     _e8m0_scale_to_reciprocal_fp32,
     _f32_to_e8m0_rceil,
-    _to_mx_rceil,
+    _to_mx_with_precomputed_scale,
     to_dtype,
     to_mx,
 )
@@ -490,17 +491,83 @@ def test_to_mx_rceil():
     torch.testing.assert_close(data_mx.qdata, ground_truth_fp8)
 
 
-def test_to_mx_rceil_fallback_nan_branch_is_cse_compatible(monkeypatch):
+@pytest.mark.parametrize("input_dtype", (torch.float32, torch.bfloat16))
+@pytest.mark.parametrize("elem_dtype", SUPPORTED_ELEM_DTYPES)
+@pytest.mark.parametrize("scaling_mode", list(ScaleCalculationMode))
+def test_to_mx_with_precomputed_scale(input_dtype, elem_dtype, scaling_mode):
+    data = torch.randn(2, 64, dtype=input_dtype)
+    blocks = data.reshape(2, 4, 16)
+    scale = _compute_e8m0_scale(blocks, elem_dtype, scaling_mode)
+    qdata = _to_mx_with_precomputed_scale(blocks, scale, elem_dtype, scaling_mode)
+
+    expected_scale, expected_qdata = to_mx(data, elem_dtype, 16, scaling_mode)
+    assert torch.equal(scale.squeeze(-1), expected_scale.view(torch.uint8))
+    assert torch.equal(qdata.view(torch.uint8), expected_qdata.view(torch.uint8))
+
+
+# Each pair of identical values forms one block. The first four maxima
+# distinguish the rounding boundaries of the four modes for FP8 and FP4.
+# fmt: off
+@pytest.mark.parametrize(
+    "elem_dtype,scaling_mode,scales,qbytes",
+    [
+        (torch.float8_e4m3fn, ScaleCalculationMode.FLOOR, [119, 119, 119, 119, 246], [0x7A, 0x7D, 0x7E, 0x7E, 0x7E]),
+        (torch.float8_e4m3fn, ScaleCalculationMode.CEIL,  [120, 120, 120, 120, 247], [0x72, 0x75, 0x76, 0x78, 0x78]),
+        (torch.float8_e4m3fn, ScaleCalculationMode.EVEN,  [119, 119, 119, 120, 255], [0x7A, 0x7D, 0x7E, 0x78, 0x7F]),
+        (torch.float8_e4m3fn, ScaleCalculationMode.RCEIL, [119, 119, 120, 120, 247], [0x7A, 0x7D, 0x76, 0x78, 0x78]),
+        (torch.float4_e2m1fn_x2, ScaleCalculationMode.FLOOR, [125, 125, 125, 125, 252], [0x66, 0x77, 0x77, 0x77, 0x77]),
+        (torch.float4_e2m1fn_x2, ScaleCalculationMode.CEIL,  [126, 126, 126, 126, 253], [0x44, 0x55, 0x66, 0x66, 0x66]),
+        (torch.float4_e2m1fn_x2, ScaleCalculationMode.EVEN,  [125, 125, 126, 126, 255], [0x66, 0x77, 0x66, 0x66, 0x33]),
+        (torch.float4_e2m1fn_x2, ScaleCalculationMode.RCEIL, [125, 126, 126, 126, 253], [0x66, 0x55, 0x66, 0x66, 0x66]),
+    ],
+)
+# fmt: on
+def test_to_mx_block_bytes(elem_dtype, scaling_mode, scales, qbytes):
+    maxima = torch.tensor(
+        [1.25, 1.625, 1.8125, 1.9375, torch.finfo(torch.float32).max,
+         0.0, 2.0**-127, math.nan, math.inf, -math.inf],
+        dtype=torch.float32,
+    )
+    data = maxima.repeat_interleave(2)
+    scale, qdata = to_mx(data, elem_dtype, 2, scaling_mode)
+    assert scale.view(torch.uint8).tolist() == scales + [0, 0, 255, 255, 255]
+    if elem_dtype == torch.float8_e4m3fn:
+        expected = torch.tensor(qbytes + [0, 0x38, 0x7F, 0x7F, 0x7F], dtype=torch.uint8)
+        expected = expected.repeat_interleave(2)
+    else:
+        expected = torch.tensor(qbytes + [0, 0x22, 0x33, 0x33, 0x33], dtype=torch.uint8)
+    assert torch.equal(qdata.view(torch.uint8), expected)
+
+
+def test_precomputed_scale_eager_saturation():
+    # A deliberately small scale exposes the difference between a raw E5M2
+    # cast (RCEIL) and saturating the scaled values before the cast (FLOOR).
+    data = torch.tensor([[65536.0, -65536.0]])
+    scale = torch.tensor([[127]], dtype=torch.uint8)
+    elem_dtype = torch.float8_e5m2
+    rceil = _to_mx_with_precomputed_scale(data, scale, elem_dtype, ScaleCalculationMode.RCEIL)
+    floor = _to_mx_with_precomputed_scale(data, scale, elem_dtype, ScaleCalculationMode.FLOOR)
+    assert torch.equal(rceil.view(torch.uint8), data.flatten().to(elem_dtype).view(torch.uint8))
+    assert floor.view(torch.uint8).tolist() == [0x7B, 0xFB]
+
+
+@pytest.mark.parametrize("same_input,expected_branches", [(True, 1), (False, 2)])
+def test_to_mx_rceil_fallback_nan_branch_is_cse_compatible(
+    monkeypatch, same_input, expected_branches
+):
     monkeypatch.setattr(mx_tensor_module, "_TORCH_VERSION_AT_LEAST_2_14", False)
 
-    def repeated_rceil(data_hp, max_abs):
-        first = _to_mx_rceil(data_hp, max_abs, 448.0)
-        second = _to_mx_rceil(data_hp, max_abs, 448.0)
+    def repeated_rceil(data_hp, other):
+        first = to_mx(data_hp, torch.float8_e4m3fn, 32, ScaleCalculationMode.RCEIL)
+        second = to_mx(
+            data_hp if same_input else other,
+            torch.float8_e4m3fn,
+            32,
+            ScaleCalculationMode.RCEIL,
+        )
         return *first, *second
 
-    data_hp = torch.randn(4, 32)
-    max_abs = data_hp.abs().amax(dim=-1, keepdim=True)
-    gm = make_fx(repeated_rceil)(data_hp, max_abs)
+    gm = make_fx(repeated_rceil)(torch.randn(4, 32), torch.randn(4, 32))
     gm.graph = fx_graph_cse(gm.graph)
 
     nan_branches = []
@@ -515,8 +582,9 @@ def test_to_mx_rceil_fallback_nan_branch_is_cse_compatible(monkeypatch):
         ):
             nan_branches.append(node.args[1])
 
-    assert len(nan_branches) == 2
-    assert nan_branches[0] is nan_branches[1]
+    assert len(nan_branches) == expected_branches
+    if not same_input:
+        assert nan_branches[0] is nan_branches[1]
     assert nan_branches[0].target == torch.ops.aten.scalar_tensor.default
     assert nan_branches[0].args[0] == 0x7F800001
 
