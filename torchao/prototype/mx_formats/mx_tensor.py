@@ -157,71 +157,165 @@ def _e8m0_scale_to_reciprocal_fp32(
     return reciprocal_fp32_bits.view(torch.float32)
 
 
-def _to_mx_rceil(
+def _compute_e8m0_scale(
     data_hp: torch.Tensor,
-    max_abs: torch.Tensor,
-    max_pos: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    A prototype implementation of MXFP scale factor derivation method described in
-    https://docs.nvidia.com/cuda/cublas/#d-block-quantization
+    elem_dtype: Union[torch.dtype, str],
+    scaling_mode: ScaleCalculationMode,
+) -> torch.Tensor:
+    """Return one biased E8M0 byte per block, keeping the block axis for broadcasting."""
+    # Reduce in the input dtype, then use FP32 for the exponent extraction.
+    # Viewing BF16 as int16 can give the wrong shape with DTensor.
+    max_abs = torch.amax(torch.abs(data_hp), -1).unsqueeze(-1).to(torch.float32)
 
-    For Nvidia GPU with Blackwell+ architecture, the scale factor derivation method
-    is accelerated by the `cvt.rp.ue8m0x2.f32` instruction via
-    `inline_asm_elementwise`, if torch.compile is on. Falls back to pure PyTorch ops
-    on other hardware and in eager mode.
-
-    Args:
-        data_hp: High precision data.
-        max_abs: Maximum absolute value for data_hp along specified dimension/block_size.
-        max_pos: The maximum value of the low precision data type.
-
-    Returns:
-        exponent: The biased exponent with dtype E8M0 in uint8 container.
-        data_lp: The targeted low precision data, in high precision container
-            (requires cast to low precision data type).
-    """
-    descale = max_abs * (1.0 / max_pos)
-
-    if (
-        # gate the inline PTX to compile only because the functionality does
-        # not work properly in eager mode due to mismatch between input and
-        # output tensor dtype (limitation of JITerator).
-        # Note: we use both `torch.compiler.is_compiling()` as well as `is_fake`
-        # because `torch.compiler.is_compiling()` properly covers
-        # microbenchmarks, and `is_fake` properly covers e2e runs where this code
-        # path is hit through `__torch_dispatch__` and
-        # `torch.compiler.is_compiling()` returns False.
-        # Note that we need both checks, as neither of them work in both benchmark
-        # and e2e use cases by themselves.
-        (torch.compiler.is_compiling() or is_fake(descale))
-        and is_sm_at_least_100()
-        # the PyTorch Core support for inline_asm_elementwise is available in
-        # 2.12.0 nightly and above
-        and torch_version_at_least("2.12.0.dev0")
-        and descale.is_cuda
-    ):
-        # Use cvt.rp.ue8m0x2.f32 to convert fp32 descale to e8m0.
-        # The instruction takes two fp32 inputs, packs two e8m0 results into uint16.
-        # We pass 0.0 as the first input (high byte) and descale as the second (low byte).
-        # Handles NaN/Inf->255 and subnormal rounding in hardware.
-        scale_e8m0_u16 = inline_asm_elementwise(
-            descale.to(torch.float32),
-            asm_str="cvt.rp.ue8m0x2.f32 $0, 0.0, $1;",
-            constraints="=h,r",
-            dtype=torch.uint16,
-        )
-        # Low byte contains e8m0 of our input; truncate uint16 -> uint8
-        exponent = scale_e8m0_u16.to(torch.uint8)
+    if elem_dtype == torch.float8_e4m3fn:
+        target_max_pow2 = F8E4M3_MAX_POW2
+        mbits = MBITS_F8_E4M3
+        max_pos = F8E4M3_MAX
+    elif elem_dtype == torch.float8_e5m2:
+        target_max_pow2 = F8E5M2_MAX_POW2
+        mbits = MBITS_F8_E5M2
+        max_pos = F8E5M2_MAX
+    elif elem_dtype == DTYPE_FP6_E2M3:
+        target_max_pow2 = F6_E2M3_MAX_POW2
+        mbits = MBITS_F6_E2M3
+        max_pos = F6_E2M3_MAX
+    elif elem_dtype == DTYPE_FP6_E3M2:
+        target_max_pow2 = F6_E3M2_MAX_POW2
+        mbits = MBITS_F6_E3M2
+        max_pos = F6_E3M2_MAX
+    elif elem_dtype == torch.float4_e2m1fn_x2:
+        target_max_pow2 = F4_E2M1_MAX_POW2
+        mbits = MBITS_F4_E2M1
+        max_pos = F4_E2M1_MAX
     else:
-        exponent = _f32_to_e8m0_rceil(descale)
+        raise AssertionError("unsupported element dtype")
 
-    rcp_fp32 = _e8m0_scale_to_reciprocal_fp32(exponent)
+    if scaling_mode == ScaleCalculationMode.RCEIL:
+        descale = max_abs * (1.0 / max_pos)
 
-    # Scale the data
-    data_lp = data_hp * rcp_fp32
+        if (
+            # gate the inline PTX to compile only because the functionality does
+            # not work properly in eager mode due to mismatch between input and
+            # output tensor dtype (limitation of JITerator).
+            # Note: we use both `torch.compiler.is_compiling()` as well as `is_fake`
+            # because `torch.compiler.is_compiling()` properly covers
+            # microbenchmarks, and `is_fake` properly covers e2e runs where this code
+            # path is hit through `__torch_dispatch__` and
+            # `torch.compiler.is_compiling()` returns False.
+            # Note that we need both checks, as neither of them work in both benchmark
+            # and e2e use cases by themselves.
+            (torch.compiler.is_compiling() or is_fake(descale))
+            and is_sm_at_least_100()
+            # the PyTorch Core support for inline_asm_elementwise is available in
+            # 2.12.0 nightly and above
+            and torch_version_at_least("2.12.0.dev0")
+            and descale.is_cuda
+        ):
+            # Use cvt.rp.ue8m0x2.f32 to convert fp32 descale to e8m0.
+            # The instruction takes two fp32 inputs, packs two e8m0 results into uint16.
+            # We pass 0.0 as the first input (high byte) and descale as the second (low byte).
+            # Handles NaN/Inf->255 and subnormal rounding in hardware.
+            scale_e8m0_u16 = inline_asm_elementwise(
+                descale.to(torch.float32),
+                asm_str="cvt.rp.ue8m0x2.f32 $0, 0.0, $1;",
+                constraints="=h,r",
+                dtype=torch.uint16,
+            )
+            # Low byte contains e8m0 of our input; truncate uint16 -> uint8
+            return scale_e8m0_u16.to(torch.uint8)
+        return _f32_to_e8m0_rceil(descale)
 
-    return exponent, data_lp
+    # rounding before calculating the largest power of 2
+    # X = 2^(floor(log2(rounding(max_abs(v)))-max_exp))
+    if scaling_mode == ScaleCalculationMode.EVEN:
+        nan_mask = torch.isnan(max_abs)
+        max_abs = max_abs.view(torch.int32)
+        val_to_add = 1 << (MBITS_F32 - mbits - 1)
+        mask = ((1 << (EBITS_F32 + SBITS)) - 1) << MBITS_F32
+        max_abs = (max_abs + val_to_add) & mask
+        max_abs = max_abs.view(torch.float32)
+        max_abs[nan_mask] = torch.tensor(
+            float("nan"), device=max_abs.device, dtype=max_abs.dtype
+        )
+
+    # Calculate the scale for different modes
+    max_abs_int32 = max_abs.view(torch.int32)
+    # For now, use `torch.bitwise_right_shift` instead of `>>` to support DTensor
+    # See https://github.com/pytorch/pytorch/issues/156533.
+    extracted_pow2 = (
+        (torch.bitwise_right_shift(max_abs_int32, MBITS_F32)) & 0b11111111
+    ) - F32_EXP_BIAS
+
+    if scaling_mode == ScaleCalculationMode.CEIL:
+        # round up: add one to scale if the mantissa is larger than 0
+        # 0x7FFFFF is equal to 23 ones
+        mantissa_gt_one = (max_abs_int32 & 0x7FFFFF) > 0
+        extracted_pow2 += mantissa_gt_one
+    elif scaling_mode not in (ScaleCalculationMode.FLOOR, ScaleCalculationMode.EVEN):
+        raise AssertionError("unsupported scaling calculation mode")
+    scale_e8m0_unbiased = extracted_pow2 - target_max_pow2
+
+    # Clamp to exponents that can be represented in e8m0
+    # add one to positive range to capture NaNs
+    scale_e8m0_unbiased = torch.clamp(
+        scale_e8m0_unbiased, min=-E8M0_EXPONENT_BIAS, max=E8M0_EXPONENT_BIAS + 1
+    )
+
+    # Create the biased e8m0 representation and cast it to 8 bits
+    scale_e8m0_biased = scale_e8m0_unbiased + E8M0_EXPONENT_BIAS
+    scale_e8m0_biased = scale_e8m0_biased.to(torch.uint8)
+
+    # No-saturation E8M0 conversion maps both NaN and Inf to 0xff.
+    return torch.where(
+        torch.isfinite(max_abs),
+        scale_e8m0_biased,
+        E8M0_EXPONENT_NAN_VAL,
+    )
+
+
+def _to_mx_with_precomputed_scale(
+    data_hp: torch.Tensor,
+    scale_e8m0_biased: torch.Tensor,
+    elem_dtype: Union[torch.dtype, str],
+    scaling_mode: ScaleCalculationMode,
+) -> torch.Tensor:
+    """Quantize blocks with unswizzled E8M0 bytes and restore the original last dimension."""
+    inv_scale = _e8m0_scale_to_reciprocal_fp32(scale_e8m0_biased)
+    data_lp = data_hp.to(torch.float32) * inv_scale
+
+    needs_eager_saturation = elem_dtype == torch.float8_e5m2 or (
+        elem_dtype == torch.float8_e4m3fn and not _TORCH_VERSION_AT_LEAST_2_13
+    )
+    if (
+        scaling_mode != ScaleCalculationMode.RCEIL
+        and needs_eager_saturation
+        and not torch._dynamo.is_compiling()
+    ):
+        # Before PyTorch 2.13, eager casts for e4m3 did not saturate finite
+        # overflow values, so torchao clamps before casting. Triton
+        # casts saturate, if we are compute bound we see a speedup if we remove
+        # this redundant clamp (in the case of compiling to Triton)
+        # TODO(#1912): PyTorch core fixed eager saturation in
+        # https://github.com/pytorch/pytorch/pull/178817 and
+        # https://github.com/pytorch/pytorch/pull/177870. Remove this
+        # workaround after torchao stops supporting PyTorch <2.13.
+        max_pos = torch.finfo(elem_dtype).max
+        data_lp = torch.clamp(data_lp, min=-max_pos, max=max_pos)
+
+    if elem_dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        data_lp = data_lp.to(elem_dtype)
+    elif elem_dtype == DTYPE_FP6_E2M3:
+        data_lp = f32_to_f6_e2m3_unpacked(data_lp)
+    elif elem_dtype == DTYPE_FP6_E3M2:
+        data_lp = f32_to_f6_e3m2_unpacked(data_lp)
+    elif elem_dtype == torch.float4_e2m1fn_x2:
+        # FP4 packs pairs along the original last dimension.
+        return pack_uint4(f32_to_f4_unpacked(data_lp.flatten(-2)))
+    else:
+        raise AssertionError("unsupported")
+
+    # Reshape after the cast to help Inductor fuse it.
+    return data_lp.flatten(-2)
 
 
 def to_mx(
@@ -251,148 +345,10 @@ def to_mx(
         *orig_shape[:-1], orig_shape[-1] // block_size, block_size
     )
 
-    # find max value of the data
-    # Note: this only implements the `minimally supported` version of
-    # https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf
-    # section 6.3.
-
-    # Calculate max_abs normally (torch.amax returns NaN if any input is NaN)
-    max_abs = torch.amax(torch.abs(data_hp), -1).unsqueeze(-1)
-
-    # We cast to float32 here because
-    # in the `max_abs_int32 = max_abs.view(hp_int_dtype)` line below,
-    # if tensor parallel is enabled then the resulting shape is 2x larger
-    # than it should be under some conditions, likely because of a bug in
-    # the `view` op with DTensor and target dtype int16.  I reproduce in
-    # torchtitan but not in a unit test, so not enough info to file a good
-    # issue in pytorch/pytorch. For now, work around. In the future we should
-    # debug and fix this properly.
-    data_hp = data_hp.to(torch.float32)
-    max_abs = max_abs.to(torch.float32)
-
-    # Set X to be the largest power-of-two less than or equal to
-    # max_abs(v), divided by the largest power of two representable
-    # in the element data type, and get the mbits at the same time
-    if elem_dtype == torch.float8_e4m3fn:
-        target_max_pow2 = F8E4M3_MAX_POW2
-        mbits = MBITS_F8_E4M3
-        max_pos = F8E4M3_MAX
-    elif elem_dtype == torch.float8_e5m2:
-        target_max_pow2 = F8E5M2_MAX_POW2
-        mbits = MBITS_F8_E5M2
-        max_pos = F8E5M2_MAX
-    elif elem_dtype == DTYPE_FP6_E2M3:
-        target_max_pow2 = F6_E2M3_MAX_POW2
-        mbits = MBITS_F6_E2M3
-        max_pos = F6_E2M3_MAX
-    elif elem_dtype == DTYPE_FP6_E3M2:
-        target_max_pow2 = F6_E3M2_MAX_POW2
-        mbits = MBITS_F6_E3M2
-        max_pos = F6_E3M2_MAX
-    elif elem_dtype == torch.float4_e2m1fn_x2:
-        target_max_pow2 = F4_E2M1_MAX_POW2
-        mbits = MBITS_F4_E2M1
-        max_pos = F4_E2M1_MAX
-    else:
-        raise AssertionError("unsupported element dtype")
-
-    if scaling_mode == ScaleCalculationMode.RCEIL:
-        scale_e8m0_biased, data_lp = _to_mx_rceil(data_hp, max_abs, max_pos)
-    else:
-        assert data_hp.dtype is torch.float32
-        hp_int_dtype = torch.int32
-        hp_mbits = MBITS_F32
-        hp_ebits = EBITS_F32
-        hp_exp_bias = F32_EXP_BIAS
-
-        # rounding before calculating the largest power of 2
-        # X = 2^(floor(log2(rounding(max_abs(v)))-max_exp))
-        if scaling_mode == ScaleCalculationMode.EVEN:
-            nan_mask = torch.isnan(max_abs)
-            max_abs = max_abs.view(hp_int_dtype)
-            val_to_add = 1 << (hp_mbits - mbits - 1)
-            mask = ((1 << (hp_ebits + SBITS)) - 1) << hp_mbits
-            max_abs = (max_abs + val_to_add) & mask
-            max_abs = max_abs.view(data_hp.dtype)
-            max_abs[nan_mask] = torch.tensor(
-                float("nan"), device=max_abs.device, dtype=max_abs.dtype
-            )
-
-        # Calculate the scale for different modes
-        max_abs_int32 = max_abs.view(hp_int_dtype)
-        # For now, use `torch.bitwise_right_shift` instead of `>>` to support DTensor
-        # See https://github.com/pytorch/pytorch/issues/156533.
-        extracted_pow2 = (
-            (torch.bitwise_right_shift(max_abs_int32, hp_mbits)) & 0b11111111
-        ) - hp_exp_bias
-
-        if scaling_mode in (ScaleCalculationMode.FLOOR, ScaleCalculationMode.EVEN):
-            scale_e8m0_unbiased = extracted_pow2 - target_max_pow2
-        elif scaling_mode == ScaleCalculationMode.CEIL:
-            # round up: add one to scale if the mantissa is larger than 0
-            # 0x7FFFFF is equal to 23 ones
-            mantissa_gt_one = (max_abs_int32 & 0x7FFFFF) > 0
-            extracted_pow2 += mantissa_gt_one
-            scale_e8m0_unbiased = extracted_pow2 - target_max_pow2
-        else:
-            raise AssertionError("unsupported scaling calculation mode")
-
-        # Clamp to exponents that can be represented in e8m0
-        # add one to positive range to capture NaNs
-        scale_e8m0_unbiased = torch.clamp(
-            scale_e8m0_unbiased, min=-E8M0_EXPONENT_BIAS, max=E8M0_EXPONENT_BIAS + 1
-        )
-
-        # Create the biased e8m0 representation and cast it to 8 bits
-        scale_e8m0_biased = scale_e8m0_unbiased + E8M0_EXPONENT_BIAS
-        scale_e8m0_biased = scale_e8m0_biased.to(torch.uint8)
-
-        # No-saturation E8M0 conversion maps both NaN and Inf to 0xff.
-        scale_e8m0_biased = torch.where(
-            torch.isfinite(max_abs),
-            scale_e8m0_biased,
-            E8M0_EXPONENT_NAN_VAL,
-        )
-
-        inv_scale = _e8m0_scale_to_reciprocal_fp32(scale_e8m0_biased)
-        data_lp = data_hp * inv_scale
-
-        needs_eager_saturation = elem_dtype == torch.float8_e5m2 or (
-            elem_dtype == torch.float8_e4m3fn and not _TORCH_VERSION_AT_LEAST_2_13
-        )
-        if needs_eager_saturation and not torch._dynamo.is_compiling():
-            # Before PyTorch 2.13, eager casts for e4m3 did not saturate finite
-            # overflow values, so torchao clamps before casting. Triton
-            # casts saturate, if we are compute bound we see a speedup if we remove
-            # this redundant clamp (in the case of compiling to Triton)
-            # TODO(#1912): PyTorch core fixed eager saturation in
-            # https://github.com/pytorch/pytorch/pull/178817 and
-            # https://github.com/pytorch/pytorch/pull/177870. Remove this
-            # workaround after torchao stops supporting PyTorch <2.13.
-            data_lp = torch.clamp(data_lp, min=-1 * max_pos, max=max_pos)
-
-    # cast to target dtype
-    if elem_dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-        data_lp = data_lp.to(elem_dtype)
-        # need to reshape at the end to help inductor fuse things
-        data_lp = data_lp.reshape(orig_shape)
-    elif elem_dtype == DTYPE_FP6_E2M3:
-        data_lp = f32_to_f6_e2m3_unpacked(data_lp)
-        # need to reshape at the end to help inductor fuse things
-        data_lp = data_lp.reshape(orig_shape)
-    elif elem_dtype == DTYPE_FP6_E3M2:
-        data_lp = f32_to_f6_e3m2_unpacked(data_lp)
-        # need to reshape at the end to help inductor fuse things
-        data_lp = data_lp.reshape(orig_shape)
-    elif elem_dtype == torch.float4_e2m1fn_x2:
-        # can't reshape at the end without handling it in the packing code,
-        # punt until later since we'll need to rethink the torch.compile
-        # approach for fp4x2 in any case
-        data_lp = data_lp.reshape(orig_shape)
-        data_lp = f32_to_f4_unpacked(data_lp)
-        data_lp = pack_uint4(data_lp)
-    else:
-        raise AssertionError("unsupported")
+    scale_e8m0_biased = _compute_e8m0_scale(data_hp, elem_dtype, scaling_mode)
+    data_lp = _to_mx_with_precomputed_scale(
+        data_hp, scale_e8m0_biased, elem_dtype, scaling_mode
+    )
 
     scale_e8m0_biased = scale_e8m0_biased.view(torch.float8_e8m0fnu)
     scale_e8m0_biased = scale_e8m0_biased.squeeze(-1)
