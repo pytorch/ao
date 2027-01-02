@@ -564,6 +564,40 @@ class TestQuantPrimitives(unittest.TestCase):
         )
         self.assertTrue(torch.equal(dequantized, dequantized_ref))
 
+    def test_quantize_affine_max_does_not_wrap_around(self):
+        # quant_max is not exactly representable in the input dtype for these
+        # cases, so the clamped maximum used to wrap around to quant_min when
+        # cast to the target dtype
+        for input_dtype, target_dtype, mapping_type in [
+            (torch.float32, torch.int32, MappingType.SYMMETRIC),
+            (torch.bfloat16, torch.int16, MappingType.SYMMETRIC),
+            (torch.bfloat16, torch.int32, MappingType.SYMMETRIC),
+            (torch.bfloat16, torch.uint16, MappingType.ASYMMETRIC),
+        ]:
+            with self.subTest(input_dtype=input_dtype, target_dtype=target_dtype):
+                input = torch.linspace(-1, 1, 8, dtype=input_dtype).reshape(1, 8)
+                block_size = (1, 8)
+                scale, zero_point = choose_qparams_affine(
+                    input, mapping_type, block_size, target_dtype
+                )
+                quantized = quantize_affine(
+                    input, block_size, scale, zero_point, target_dtype
+                ).to(torch.int64)
+                # the largest input value maps to the top of the range
+                self.assertGreater(quantized[0, -1], quantized[0, -2])
+                self.assertGreater(quantized[0, -1], 0)
+                dequantized = dequantize_affine(
+                    quantized.to(target_dtype),
+                    block_size,
+                    scale,
+                    zero_point,
+                    target_dtype,
+                    output_dtype=torch.float32,
+                )
+                torch.testing.assert_close(
+                    dequantized, input.float(), atol=1e-2, rtol=0
+                )
+
     @unittest.skipIf(is_fbcode(), "broken in fbcode")
     def test_quantize_dequantize_channel_asym_4d(self):
         input = torch.randn(3, 3, 10, 10)
