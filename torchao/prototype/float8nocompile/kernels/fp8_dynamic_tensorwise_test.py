@@ -87,39 +87,43 @@ def test_fp8_hp_to_fp8_row_major(input_shape: tuple[int, int], algo: KernelAlgor
     [KernelAlgorithm.REDUCTION, KernelAlgorithm.ATOMIC_MAX],
 )
 @pytest.mark.parametrize(
-    "input_shape",
-    [(2, 4), (32, 16), (512, 512)],
+    "fp8_dtype",
+    [torch.float8_e4m3fn, torch.float8_e5m2],
 )
-def test_fp8_hp_to_fp8_row_major_t(input_shape: tuple[int, int], algo: KernelAlgorithm):
+@pytest.mark.parametrize(
+    "input_shape",
+    [(16, 32), (32, 256), (200, 100), (100, 200), (129, 129)],
+)
+def test_fp8_hp_to_fp8_row_major_t(
+    input_shape: tuple[int, int],
+    fp8_dtype: torch.dtype,
+    algo: KernelAlgorithm,
+):
     assert torch.cuda.is_available()
     device = "cuda"
-    input_bf16 = torch.tensor(
-        [[1, 2, 3], [4, 5, 6]], dtype=torch.bfloat16, device=device
-    )
-    x_bf16 = input_bf16.clone().detach().to(device)
-    y_bf16 = input_bf16.clone().detach().to(device)
+    input_bf16 = torch.randn(input_shape, dtype=torch.bfloat16, device=device)
 
     # production implementation
     x_fp8_row_major = hp_tensor_to_float8_dynamic(
-        x_bf16,
-        torch.float8_e4m3fn,
+        input_bf16,
+        fp8_dtype,
         LinearMMConfig(),
     )
     x_fp8_row_major_t = x_fp8_row_major.t().contiguous()
 
     # float8nocompile triton implementation
     y_fp8_row_major_t = hp_to_fp8_row_major_t(
-        y_bf16,
-        torch.float8_e4m3fn,
+        input_bf16,
+        fp8_dtype,
         LinearMMConfig(),
         algo=algo,
     )
 
     # check scales
-    assert torch.eq(x_fp8_row_major_t._scale, y_fp8_row_major_t._scale)
+    assert torch.equal(x_fp8_row_major_t._scale, y_fp8_row_major_t._scale)
 
     # check data
-    assert torch.all(torch.eq(x_fp8_row_major_t._data, y_fp8_row_major_t._data))
+    assert torch.equal(x_fp8_row_major_t._data, y_fp8_row_major_t._data)
 
     # check shapes
     assert x_fp8_row_major_t.shape == y_fp8_row_major_t.shape
@@ -131,17 +135,11 @@ def test_fp8_hp_to_fp8_row_major_t(input_shape: tuple[int, int], algo: KernelAlg
     assert is_row_major(x_fp8_row_major_t.stride())
     assert is_row_major(y_fp8_row_major_t.stride())
 
-    # check underlying memory layout
-    assert (
-        x_fp8_row_major_t._data.storage().tolist()
-        == y_fp8_row_major_t._data.storage().tolist()
-    )
-
     # assert that error is raised when input tensor is not contiguous
     with pytest.raises(AssertionError, match="tensor must be contiguous"):
-        hp_to_fp8_row_major(
-            y_bf16.t(),  # transpose so tensor memory layout is no longer contiguous
-            torch.float8_e4m3fn,
+        hp_to_fp8_row_major_t(
+            input_bf16.t(),  # transpose so tensor memory layout is no longer contiguous
+            fp8_dtype,
             LinearMMConfig(),
         )
 
