@@ -214,6 +214,48 @@ quant_lib = torch.library.Library("torchao", "FRAGMENT")
 register_custom_op = _register_custom_op(quant_lib)
 
 
+# Number of significand bits, including the implicit one, of the float dtypes
+# that quantize_affine computes in. Integers up to 2**bits are exact.
+_FLOAT_SIGNIFICAND_BITS = {
+    torch.float32: 24,
+    torch.float16: 11,
+    torch.bfloat16: 8,
+}
+
+
+def _cast_to_quantized_dtype(
+    quant: torch.Tensor,
+    quant_min: Union[int, float],
+    quant_max: Union[int, float],
+    output_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Cast clamped quantized values to output_dtype without wrapping around.
+
+    The values were clamped to [quant_min, quant_max] in the dtype of ``quant``.
+    If that dtype cannot represent a bound exactly (for example 32767 in
+    bfloat16 or 2**31 - 1 in float32), the bound rounds away from zero to a
+    value outside the range of output_dtype, and the cast wraps it around to
+    the other end of the range. Clamp again to the closest representable
+    values inside the range before casting.
+    """
+    bits = _FLOAT_SIGNIFICAND_BITS.get(quant.dtype)
+    if bits is None or not (isinstance(quant_min, int) and isinstance(quant_max, int)):
+        return quant.to(output_dtype)
+
+    def toward_zero(v: int) -> int:
+        a = abs(v)
+        if a <= 2**bits:
+            return v
+        step = 2 ** (a.bit_length() - bits)
+        r = (a // step) * step
+        return r if v > 0 else -r
+
+    lo, hi = toward_zero(quant_min), toward_zero(quant_max)
+    if lo != quant_min or hi != quant_max:
+        quant = quant.clamp(lo, hi)
+    return quant.to(output_dtype)
+
+
 class _Round(torch.autograd.Function):
     """
     Implementation of generic round operation with backward STE.
@@ -445,14 +487,15 @@ def _quantize_affine(
     # torch.uintx dtypes yet
     if output_dtype in _SUB_BYTE_UINT_BOUNDS:
         output_dtype = torch.uint8
-    return _quantize_affine_no_dtype_cast(
+    quant = _quantize_affine_no_dtype_cast(
         input,
         block_size,
         scale,
         zero_point,
         quant_min,
         quant_max,
-    ).to(output_dtype)
+    )
+    return _cast_to_quantized_dtype(quant, quant_min, quant_max, output_dtype)
 
 
 def _quantize_affine_no_dtype_cast(
@@ -560,14 +603,15 @@ def _quantize_affine_tinygemm(
     # torch.uintx dtypes yet
     if output_dtype in _SUB_BYTE_UINT_BOUNDS:
         output_dtype = torch.uint8
-    return _quantize_affine_tinygemm_no_dtype_cast(
+    quant = _quantize_affine_tinygemm_no_dtype_cast(
         input,
         block_size,
         scale,
         zero_point,
         quant_min,
         quant_max,
-    ).to(output_dtype)
+    )
+    return _cast_to_quantized_dtype(quant, quant_min, quant_max, output_dtype)
 
 
 def _quantize_affine_tinygemm_no_dtype_cast(
@@ -677,14 +721,15 @@ def _quantize_affine_no_zero_point(
     # torch.uintx dtypes yet
     if output_dtype in _SUB_BYTE_UINT_BOUNDS:
         output_dtype = torch.uint8
-    return _quantize_affine_no_zero_point_no_dtype_cast(
+    quant = _quantize_affine_no_zero_point_no_dtype_cast(
         input,
         block_size,
         scale,
         zero_point,
         quant_min,
         quant_max,
-    ).to(output_dtype)
+    )
+    return _cast_to_quantized_dtype(quant, quant_min, quant_max, output_dtype)
 
 
 def _quantize_affine_no_zero_point_no_dtype_cast(
